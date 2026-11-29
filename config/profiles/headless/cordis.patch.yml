@@ -26,3 +26,9 @@
 - id: approval
   config:
     policy: never
+
+# 刷 B 站值班轮也要能用当前会话的 xdpool 模型（hy4flash-free）。
+# 从 web profile 复用同一个 dsh-xdpool 安装（凭据在 $DSH_HOME/.xdpool，跨 profile 共用）。
+- insert:
+    - id: llm-xdpool
+      name: dsh-xdpool

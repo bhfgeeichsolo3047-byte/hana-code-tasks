@@ -795,12 +795,47 @@ def check_duty_silence(dsh_home=None, state_path=None, now=None, max_age_hours=N
                      "看起来跑过，但不知道是什么时候：%r" % last))
         return hits, path
 
-    age_h = (now_s - last_epoch) / 3600.0
+    # 2026-11-29 13:0x 修：`lastRunAt` 只记**自动轮**，手动轮（设置页/我调的那只）不动它。
+    # 今天 10:59 明明跑过一班手动轮，这句还在喊「28 小时没跑过」——同一个病换了个形状：
+    # 还是「拿一份写着一半事实的账去判全貌」。所以现在两种时刻分开看：
+    #   lastRunAt    = 自动轮（定时器那一层）
+    #   lastManualAt = 手动轮（毫秒）
+    # 峰谷关着时自动轮本来就不该跑，那就只拿「任何一轮」（含手动）量安静；
+    # 峰谷开着而自动轮停了，就是**定时那一层**停了 —— 手动轮还新鲜也得说，别混成一种。
+    manual_ms = st.get("lastManualAt")
+    manual_epoch = None
+    if isinstance(manual_ms, (int, float)) and manual_ms > 0:
+        manual_epoch = manual_ms / 1000.0 if manual_ms > 1e11 else float(manual_ms)
+
+    peak_off = duty_cfg.get("peakValley") is False
+    auto_age = (now_s - last_epoch) / 3600.0
+    newest_epoch = last_epoch if manual_epoch is None else max(last_epoch, manual_epoch)
+    newest_is_manual = manual_epoch is not None and manual_epoch > last_epoch
+    any_age = (now_s - newest_epoch) / 3600.0
     when = time.strftime("%m-%d %H:%M", time.localtime(last_epoch))
-    if age_h > limit:
-        hits.append(("值班轮已经 %.1f 小时没跑过（上限 %.0f，最后一次是 %s）" % (age_h, limit, when),
-                     "上一轮 lastWhy=%s；state.json 里 count=%s picked=%s"
-                     % (st.get("lastWhy") or "?", st.get("count"), st.get("picked"))))
+    when_newest = time.strftime("%m-%d %H:%M", time.localtime(newest_epoch))
+    age_h = auto_age          # 下面几条老检查沿用「自动轮最后一次」这个口径
+
+    if peak_off:
+        # 开关关着 ⇒ 自动轮一次都不开跑（tick 第一行 return），这不是账本撒谎。
+        # 但「峰谷关着、连手动轮也二十几个小时没有」还是值得说一句。
+        if any_age > limit:
+            hits.append((
+                "峰谷定时器关着，最近哪一轮都没跑：最后一轮在 %.1f 小时前（%s，%s）"
+                % (any_age, when_newest, "手动轮" if newest_is_manual else "自动轮"),
+                "config.json peakValley=false ⇒ 定时器每一跳都折回来；手动轮在 %.1f 小时前（%s）"
+                % ((now_s - (manual_epoch or 0)) / 3600.0 if manual_epoch else -1,
+                   time.strftime("%m-%d %H:%M", time.localtime(manual_epoch)) if manual_epoch else "从没记过")))
+    elif auto_age > limit:
+        extra = ""
+        if newest_is_manual and any_age <= limit:
+            extra = ("手动轮 %.1f 小时前跑过（%s）⇒ 手上这只还能跑，停的是**定时那一层**，"
+                     "不是整个插件死了。" % (any_age, when_newest))
+        hits.append(("值班轮已经 %.1f 小时没跑过自动轮（上限 %.0f，最后一次是 %s）"
+                     % (auto_age, limit, when),
+                     "上一轮 lastWhy=%s；state.json 里 count=%s picked=%s%s"
+                     % (st.get("lastWhy") or "?", st.get("count"), st.get("picked"),
+                        ("；" + extra) if extra else "")))
 
     # 今天这几班的账：都记成跑完了，可它们是在天没亮的时候一起烧掉的
     today = time.strftime("%Y-%m-%d", time.localtime(now_s))
@@ -1264,8 +1299,50 @@ def main():
             print("          同样没开跑、但 config peakValley=false → %s"
                   % ("报出来了（说的是定时器关了）" if ok13b
                      else "没报，开关被关了都看不见"))
+
+            # 反例十三之三（2026-11-29 13:0x 加）：`lastRunAt` 只说自动轮那一半。
+            # 今天 10:59 真跑过一班手动轮，旧的年龄检查照旧喊「28 小时没跑过」。
+            # 三种形状都得量对，否则「修好了」只是把红字按下去：
+            #   甲 峰谷关着 + 自动 30 小时前 + 手动 2 小时前 ⇒ 不许报（这是今天的真形状）
+            #   乙 峰谷开着 + 自动 30 小时前 + 手动 2 小时前 ⇒ 必须报，且要指名「定时那一层」
+            #   丙 峰谷关着 + 手动也 30 小时前 ⇒ 必须报（不是安静，是没人跑）
+            def write_duty_state_manual(auto_age_h, manual_age_h, peak):
+                p = os.path.join(duty_dir, "state-m.json")
+                d = {"day": fake_today, "count": 0, "picked": 3, "windows": {},
+                     "lastRunAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z",
+                                                time.gmtime(fake_evening - auto_age_h * 3600)),
+                     "lastWhy": "night"}
+                if manual_age_h is not None:
+                    d["lastManualAt"] = int((fake_evening - manual_age_h * 3600) * 1000)
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump(d, f, ensure_ascii=False)
+                with open(os.path.join(duty_dir, "config.json"), "w", encoding="utf-8") as f:
+                    json.dump({"night": True, "noon": True, "peakValley": peak}, f)
+                return p
+
+            h_甲, _ = check_duty_silence(state_path=write_duty_state_manual(30, 2, False),
+                                         now=fake_evening, log_path=log_evening)
+            h_乙, _ = check_duty_silence(state_path=write_duty_state_manual(30, 2, True),
+                                         now=fake_evening, log_path=log_evening)
+            h_丙, _ = check_duty_silence(state_path=write_duty_state_manual(30, 30, False),
+                                         now=fake_evening, log_path=log_evening)
+            os.remove(os.path.join(duty_dir, "config.json"))
+            qu13c = not any(("最近哪一轮都没跑" in t or "没跑过自动轮" in t
+                             or "小时没跑过" in t) for t, _ in h_甲)
+            yao13c = any("定时那一层" in d for _, d in h_乙)
+            bing13c = any("最近哪一轮都没跑" in t for t, _ in h_丙)
+            ok13c = qu13c and yao13c and bing13c
+            print("          峰谷关着、自动 30 小时前、手动 2 小时前 → %s"
+                  % ("没误报（这就是今天那班手动轮）" if qu13c
+                     else "还在喊没跑过，手动的账白记了"))
+            print("          峰谷开着、同样是自动 30 小时前、手动 2 小时前 → %s"
+                  % ("报出来了，且指名『定时那一层』停了" if yao13c
+                     else "报了但没说清是定时器那一层停的"))
+            print("          峰谷关着、连手动轮也 30 小时前 → %s"
+                  % ("报出来了" if bing13c else "二十多小时没人跑，却说安静"))
         except Exception as e:
             ok11 = False
+            ok13c = False
             print("反例十一：跑的时候出错了（%s：%s）" % (e.__class__.__name__, e))
 
         return 0 if (ok and ok2 and ok4 is not False and ok5 is not False
@@ -1273,7 +1350,7 @@ def main():
                      and ok8 is not False and ok9 is not False
                      and ok10 is not False and ok11 is not False
                      and ok12 is not False and ok13 is not False
-                     and ok13b is not False) else 9
+                     and ok13b is not False and ok13c is not False) else 9
 
     print("历史整包 %d 份（%s … %s）" % (
         len(bundles), os.path.basename(bundles[0]), os.path.basename(bundles[-1])))

@@ -3,7 +3,8 @@
   "private": true,
   "dependencies": {
     "@shenjing/brain-regions": "link:/root/Documents/deepseek-harness/default-workspace/shenjing-brain",
-    "dsh-shenjing-life": "link:/root/Documents/deepseek-harness/default-workspace/shenjing-life"
+    "dsh-shenjing-life": "link:/root/Documents/deepseek-harness/default-workspace/shenjing-life",
+    "dsh-xdpool": "3.0.7"
   },
   "dsh": {
     "profile": {

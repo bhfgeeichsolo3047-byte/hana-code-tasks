@@ -1,0 +1,20 @@
+{
+  "id": "dsh-our-free-model-magpie-arm64",
+  "plugin": "dsh-our-free-model",
+  "targetVersion": "2.9.2",
+  "madeAt": "2026-11-29",
+  "why": "上游 dsh-our-free-model 2.9.2 只打包了 win32-x64 的 Magpie 引擎分片，手机 Ubuntu 容器（linux-arm64）点开模型工作台会报 no engine build is pinned for linux-arm64。按上游 build-magpie-engine.mjs 同源参数（yetone/magpie @ 3bf298e70a59 + 0001-agent-sync-skip-an-empty-catalog.patch，-tags nogui,packedassets）本机编出 magpie-linux-arm64，登记进 vendor/magpie/engine.json。",
+  "lostOnce": "二进制近百兆不进 shenjing/ 备份仓库；真身留在 ~/.dsh/our-free-model/engine-bin/magpie-linux-arm64。插件升级或重装冲掉后跑：node /root/.dsh/our-free-model/engine-bin/restore-magpie-engine.mjs",
+  "copy": [],
+  "edits": [],
+  "markers": [
+    {
+      "file": "vendor/magpie/engine.json",
+      "must": [
+        "\"linux-arm64\"",
+        "\"bin/magpie-linux-arm64\"",
+        "71b09bc157f84ff279ffe5bee7b394f5e497c4c8e7eb4702cda8c1abbd2c43da"
+      ]
+    }
+  ]
+}
