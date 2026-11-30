@@ -8,26 +8,38 @@ DSH 插件：**唤醒与内分泌** —— 让"我在不在、我什么状态、
 
 | 工具 | 干什么 |
 |---|---|
-| `life_status` | 看现在：唤醒表全部条目、mind.json、今天醒了几次 / 主动发了几条、是不是静默时段、open_loops 未完成条数与最旧那条几天了、日志在哪 |
-| `life_wake` | 跑一次唤醒循环的**读取部分**，返回 wake packet（mind + 未完成 loops + 最近三天 journal 末尾各 800 字 + 该不该发消息 + 三问模板）。**它自己不调模型** |
-| `life_mood` | 写 `mind.json`。硬规则：**reason 必填、去空白后至少 8 个字符**（写不出具体的事就别写）；`selfReport=true` ⇒ `source="self"`；每次写都在 changelog.md 留一行 |
-| `life_loops` | 读写 `open_loops.md`（只认 `- [ ]` / `- [x]` 行，别的行一个字都不动） |
-| `life_clock` | 读写 `clock.json`。`add` 要 id + when("HH:MM")；`remove` 不需要理由但留痕；`kind=loop/silence` 的内置条目不许删（可以 disable） |
+| `life_status` | 看现在：生效配置、模型解析结果、唤醒表全部条目、信号（`hoursSinceTalk` / `oldestLoopHours`）、`mind.json`、今天醒了几次 / 主动发了几条、是不是静默时段、`open_loops` 未完成条数与最旧那条几天了、日志在哪 |
+| `life_wake` | 跑一次唤醒循环的**读取部分**，返回 wake packet（`mind` + 默认只含未完成的 `loops` 并保留原 `index`，可传 `includeDone=true` 看全量 + 最近三天 `journal` 末尾各 800 字 + 该不该发消息 + 三问模板）。**它自己不调模型** |
+| `life_mood` | 写 `mind.json`。硬规则：**reason 必填、去空白后至少 8 个字符**（写不出具体的事就别写）；`selfReport=true` ⇒ `source="self"`；每次写都在 `changelog.md` 留一行 |
+| `life_loops` | 读写 `open_loops.md`（只认 `- [ ]` / `- [x]` 行，别的行一个字都不动；`list` 支持 `onlyOpen=true`） |
+| `life_clock` | 读写 `clock.json`。`add` 要 id + when("HH:MM")；`remove` 不需要理由但留痕；`kind=loop/silence` 的内置条目不许删（可以 disable），也可在调度中按待办滞留或久未对话信号自动触发（带冷却） |
+| `life_tell` | 发一条主动通知（先走手机 MCP 桥，再回退 HTTP 3090 / 桌面 Toast）；闸门写死在代码里（静默时段 / 一天一条 / 间隔），发送后会重读最新 `state.json` 合并计数 |
 
-定时器每 60 秒一跳（`ctx.setInterval`）。到点 ⇒ 起一个 headless 会话（真命令行见下）⇒ 那一轮自己决定做什么 ⇒ 回来结算：日志追加一条、`state.json` 更新、必要时降频。
+定时器每 60 秒一跳（`ctx.interval` / `ctx.setInterval`，卸载时兼容调用 disposer 函数与 `clearInterval`）。到点 ⇒ 起一个 headless 会话（真命令行见下）⇒ 那一轮自己决定做什么 ⇒ 回来结算：日志追加一条、`state.json` 原子更新、必要时降频并清理超额历史唤醒会话。
+
+## 配置项（Config，均带默认值，支持无参挂载）
+
+- `headlessProfile`（默认 `headless`）/ `hostProfile`（默认 `web`）
+- `wakeTimeoutMinutes`（默认 `20`，单轮唤醒看门狗超时，正常退出时自动清理定时器）
+- `silenceStart` / `silenceEnd`（默认 `00:00`–`07:30`，只禁发消息，不禁醒来）
+- `maxWakesPerDay`（默认 `6`）/ `baseGapMinutes`（默认 `90`）
+- `diagLogMaxMB`（默认 `2`，仅轮转 `plugin.log` / `wake-run.log` 为 `.prev`，不影响 `log/*.jsonl`）
+- `retainWakeSessions`（默认 `20`，`0` 表示不清理 headless 单轮唤醒会话）
+- `backupIntervalHours`（默认 `20`）/ `backupTimeoutMinutes`（默认 `15`，含退出码与超时日志）
+- `phoneNotifyTimeoutMs`（默认 `8000`，MCP/HTTP 通知超时，对端提前断开会立即返回失败）
 
 ## 文件都在哪
 
 ```
 家（器官）=$DSH_HOME/shenjing-life/        ← ctx.get('dshHomePath')('shenjing-life')，是**函数**不是字符串
   clock.json        唤醒表（旧稿的 clock.yml ⇒ JSON，省一个 YAML 依赖）
-  state.json        机器状态：上次醒 / 今天几次 / 连续空转 / stretch / 每条今天跑过没有
+  state.json        机器状态（原子写）：上次醒 / 今天几次 / 连续空转 / stretch / 每条今天跑过没有 / loopFirstSeen
   mind.json         结构化状态（computed 或 self）
   changelog.md      我改过什么、为什么（只追加）
   log/YYYY-MM-DD.jsonl   每次唤醒一条，**append-only**
-  plugin.log / wake-run.log   排障流水
+  plugin.log / wake-run.log   排障流水（含轮次分隔头尾，超限轮转为 .prev）
 书桌（档案）= workspace/shenjing/          ← open_loops.md 和 journal/ 在这儿
-  open_loops.md     没做完的事
+  open_loops.md     没做完的事（oldestDays 优先取条目日期 / loopFirstSeen，不因增删某一条而整体归零）
 ```
 
 ## 三条硬规矩
@@ -36,16 +48,16 @@ DSH 插件：**唤醒与内分泌** —— 让"我在不在、我什么状态、
 2. **参数 schema 是逐属性的隐含对象**，不是完整 JSON Schema：必填写在属性上（`required: true`）。写成 `{type:'object',properties:{...}}` 会被 `defineTool` 抛 `JsonSchemaError` ⇒ **整条插件不激活**。
 3. **log 只追加**：日志统一走 `appendLine()`（内部只有 `appendFileSync`）；代码里没有一条改 `log/*.jsonl` 的路径（selfcheck 有静态检查盯着）。
 
-## 静默时段（00:00–07:30）
+## 静默时段（默认 00:00–07:30）
 
 **可以唤醒思考，但不许发消息**。wake packet 里 `sendAllowed=false / sendBlockedBy="silent"`，wake 提示词里也写死了这一条。
 心情不算要紧，想他不算要紧（设计 v2 §9.3）。
 
 ## 节流 / 降频
 
-- 两次唤醒间隔 ≥ 90 分钟 × `stretch`；一天最多 6 次。
+- 两次唤醒间隔 ≥ 90 分钟 × `stretch`；一天最多 6 次（均可通过 Config 调整）。
 - 连续 3 次空转 ⇒ `stretch` ×1.5（最多 ×4）；一旦有 activity 立刻回 1。
-- 空转 / 活动的判据是**文件动没动**（journal / open_loops / mind / clock），不靠模型自己报告。
+- 空转 / 活动的判据是**文件动没动**（`journal/`、`discoveries/`、`notes/`、`feelings.md`、`worldview.md`、`self.md`、`open_loops.md`、`mind.json`、`clock.json`），不靠模型自己报告；心跳与排障日志不计入活动。
 - 「降频」不叫「累」（设计 v2 §9.1）。
 
 ## 装 / 卸（由使用者或上级代理做）

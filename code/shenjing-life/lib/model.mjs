@@ -283,7 +283,7 @@ export function renderHeadlessOverlay(selection) {
 /** 原子写入 headless-overlay.yml */
 export function writeHeadlessOverlay(file, selection) {
   const content = renderHeadlessOverlay(selection)
-  const tmp = file + '.tmp'
+  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
   try {
     writeFileSync(tmp, content, 'utf8')
     renameSync(tmp, file)

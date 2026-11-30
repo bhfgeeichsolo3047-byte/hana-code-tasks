@@ -155,24 +155,41 @@ function localDefineTool(options, log) {
 }
 
 /**
+ * 从宿主树或自身依赖解析一个可选 peer 包；拿不到返回 null（绝不抛错）
+ */
+async function resolveHostPkg(pkgName, fullName, log) {
+  const fromHost = await fromHostTree(pkgName, log)
+  if (fromHost) return fromHost
+  try {
+    const bare = await import(fullName)
+    log(pkgName + '：宿主树里没有，用自己依赖里那份')
+    return bare
+  } catch (e) {
+    log(pkgName + ' 拿不到（' + String(e?.code || '') + '）')
+    return null
+  }
+}
+
+/**
  * 取回宿主半端要用的一点点东西
- * @returns {Promise<{defineTool: Function, notes: string[]}>}
+ * @returns {Promise<{z: any, defineTool: Function, notes: string[]}>}
  */
 export async function loadHostDeps() {
   const notes = []
   const log = (m) => notes.push(m)
 
+  const zMod = await resolveHostPkg('schemastery', '@deepseek-ai/schemastery', log)
+  const z = zMod?.default ?? zMod ?? null
+  if (!z) log('schemastery 彻底拿不到 —— 没有 Config，设置页会降级（插件本体照常跑）')
+
   let defineTool = null
-  const dtMod = await fromHostTree('dsh-tools', log)
+  const dtMod = await resolveHostPkg('dsh-tools', '@deepseek-ai/dsh-tools', log)
   if (dtMod?.defineTool) {
     defineTool = dtMod.defineTool
   } else {
-    try {
-      const bare = await import('@deepseek-ai/dsh-tools')
-      if (bare?.defineTool) { defineTool = bare.defineTool; log('dsh-tools：宿主树里没有，用自己依赖里那份') }
-    } catch (e) { log('dsh-tools 拿不到（' + String(e?.code || '') + '）—— 用本地等价实现顶上') }
+    log('dsh-tools 用本地等价实现顶上')
+    defineTool = (options) => localDefineTool(options, log)
   }
-  if (!defineTool) defineTool = (options) => localDefineTool(options, log)
 
-  return { defineTool, notes }
+  return { z, defineTool, notes }
 }

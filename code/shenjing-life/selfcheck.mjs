@@ -16,9 +16,11 @@
  *    —— 第一次就是那么写的：假 dsh 自己语法错、exit 1，白查了一轮。
  * ============================================================================
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync, statSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import http from 'node:http'
+import net from 'node:net'
 
 const NL = String.fromCharCode(10)
 const SANDBOX = join(tmpdir(), 'dsh-shenjing-life-selfcheck')
@@ -49,7 +51,7 @@ for (const [d, txt] of [['01-01', '第一天'], ['01-02', '第二天'], ['01-03'
 // ⚠️ 家目录以插件传进来的 SHENJING_LIFE_HOME 为准（第一版自检自己拼路径，错了一层，白查一轮）
 const fakeSrc = [
   '// 自检用的假 dsh：不是真的 headless 会话，只用来把 spawn -> 退出 -> 结算 这条路走完',
-  'import { appendFileSync, existsSync, writeFileSync } from "node:fs"',
+  'import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"',
   'import { join } from "node:path"',
   '// 2026-10-25 Windows：家目录不许再写死 /tmp/…（Windows 上 /tmp 落到 C:\tmp，跟 tmpdir() 不是一处）',
   '// 改成读插件传进来的 SHENJING_LIFE_HOME —— 它传错，spawn-seen.json 就落不到 PLUGIN_HOME 里，断言照样会红',
@@ -58,6 +60,10 @@ const fakeSrc = [
   'writeFileSync(join(home, "spawn-seen.json"), JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), env: { SHENJING_LIFE_HOME: home, SHENJING_ARCHIVE: archive } }, null, 2))',
   'if (existsSync(join(home, "mode-activity"))) {',
   '  appendFileSync(join(archive, "journal", "extra-activity.md"), "（假 dsh 写的）这一轮动了文件" + String.fromCharCode(10))',
+  '}',
+  'if (existsSync(join(home, "mode-discovery"))) {',
+  '  mkdirSync(join(archive, "discoveries"), { recursive: true })',
+  '  appendFileSync(join(archive, "discoveries", "whale-note.md"), "（假 dsh 写的）发现笔记" + String.fromCharCode(10))',
   '}',
   'process.exit(0)',
 ].join(NL)
@@ -644,6 +650,376 @@ const nullOv = modelLib.renderHeadlessOverlay(null)
 ok(nullOv.includes('- id: credentials') && nullOv.includes('- id: authorization') && nullOv.includes('- id: deepseek-account') && !nullOv.includes('agent-default-model'),
   'renderHeadlessOverlay(null) 保留凭据解锁且不写入 agent-default-model')
 mockDefaultModel = { provider: 'xdpool', model: 'hy4flash-free', reasoningEffort: 'high', remembers: false }
+
+/* ── ⑯ P0：看门狗清理 + spawn error 复位 + lastFired 保真 ───────────────────── */
+head('⑯ P0：看门狗在正常退出时清掉 / 超时能掐 / error 复位 / lastFired 保留开始时刻')
+{
+  const logCountNow = () => {
+    try { return readFileSync(join(files.logDir, todayKey + '.jsonl'), 'utf8').split(NL).filter(Boolean).length }
+    catch { return 0 }
+  }
+  const pluginLogText = () => { try { return readFileSync(files.pluginLogFile, 'utf8') } catch { return '' } }
+
+  // 1) 正常退出时清掉看门狗：timeoutMs=350，正常 50ms 退完，等 550ms 后绝不误喊"掐掉"
+  const pOffset1 = pluginLogText().length
+  const wBefore1 = stateNow().wakesToday
+  const rOk = life.runRound('selfcheck:wd-clear', null, { timeoutMs: 350 })
+  ok(rOk.started === true, '看门狗清零测试：正常轮次起跑')
+  ok(await waitFor(() => !life.isRoundInFlight() && stateNow().wakesToday === wBefore1 + 1, 6000),
+    '看门狗清零测试：正常轮次结算完成')
+  await wait(500)
+  const pSlice1 = pluginLogText().slice(pOffset1)
+  ok(!life.isRoundInFlight() && !pSlice1.includes('掐掉'),
+    '正常退出后看门狗已 clearTimeout，未再误记"掐掉"', pSlice1.trim())
+
+  // 2) 真超时卡住：看门狗掐掉子进程，复位 roundInFlight 并记 result=failed
+  const HANG_BIN = join(SANDBOX, 'hang-bin.js')
+  writeFileSync(HANG_BIN, 'setTimeout(() => {}, 60000);', 'utf8')
+  const pOffset2 = pluginLogText().length
+  const jlBefore2 = logCountNow()
+  const rHang = life.runRound('selfcheck:wd-hang', null, { command: process.execPath, args: [HANG_BIN], timeoutMs: 250 })
+  ok(rHang.started === true, '超时测试：卡住子进程已拉起')
+  ok(await waitFor(() => !life.isRoundInFlight() && logCountNow() >= jlBefore2 + 1, 5000),
+    '超时被看门狗掐掉并完成结算（未锁死 roundInFlight）')
+  const pSlice2 = pluginLogText().slice(pOffset2)
+  const lastLogHang = JSON.parse(readFileSync(join(files.logDir, todayKey + '.jsonl'), 'utf8').split(NL).filter(Boolean).pop() || '{}')
+  ok(pSlice2.includes('掐掉') && lastLogHang.result === 'failed' && lastLogHang.trigger === 'selfcheck:wd-hang',
+    '超时后日志记为 failed 且写明了掐掉原因', JSON.stringify(lastLogHang))
+
+  // 3) spawn error（如可执行文件不存在）必须复位 roundInFlight，不锁死后续 tick
+  const jlBefore3 = logCountNow()
+  const wBefore3 = stateNow().wakesToday
+  const rErr = life.runRound('selfcheck:spawn-err', null, {
+    command: join(SANDBOX, 'definitely-missing-dsh-bin'),
+    args: [],
+    timeoutMs: 400,
+  })
+  ok(rErr.started === true, 'spawn error 测试：发起不存在的可执行文件')
+  ok(await waitFor(() => !life.isRoundInFlight() && stateNow().wakesToday === wBefore3 + 1, 4000),
+    'child.on(error) 触发后复位 roundInFlight 并完成单次结算')
+  await wait(450)
+  const jlAfter3 = logCountNow()
+  const lastLogErr = JSON.parse(readFileSync(join(files.logDir, todayKey + '.jsonl'), 'utf8').split(NL).filter(Boolean).pop() || '{}')
+  ok(jlAfter3 === jlBefore3 + 1 && lastLogErr.result === 'failed',
+    'spawn error 只落一次 failed 账（没有重复结算）', JSON.stringify(lastLogErr))
+  const afterErrTick = life.tick(at(23, 51))
+  ok(afterErrTick.why !== 'in-flight', 'spawn error 之后后续 tick 不被误判为 in-flight（why=' + afterErrTick.why + '）')
+
+  // 4) commitWake 保留起跑时的 lastFired，不被退出时刻覆写
+  const tStart = at(10, 5)
+  const tEnd = at(10, 35)
+  writeFileSync(files.stateFile, JSON.stringify({
+    ...stateNow(),
+    lastFired: { ...stateNow().lastFired, 'start-keep': st.localIso(tStart) },
+  }, null, 2), 'utf8')
+  life.commitWake({ trigger: 'clock:start-keep@10:05', entryId: 'start-keep', at: tEnd, startedAt: tStart, result: 'idle' })
+  ok(stateNow().lastFired['start-keep'] === st.localIso(tStart),
+    'commitWake 保留起跑时刻 ' + st.localIso(tStart) + '（不被结束时刻 ' + st.localIso(tEnd) + ' 覆盖）',
+    stateNow().lastFired['start-keep'])
+}
+
+/* ── ⑰ P1：wake-run.log 分隔头尾 + 排障流水轮转 ─────────────────────────────── */
+head('⑰ P1：wake-run.log 轮次分隔头尾与 rotateDiagFile 轮转')
+{
+  const wakeRunText = existsSync(files.wakeLogFile) ? readFileSync(files.wakeLogFile, 'utf8') : ''
+  ok(wakeRunText.includes('===== WAKE START') && wakeRunText.includes('===== WAKE END'),
+    'wake-run.log 包含清晰的轮次 WAKE START / WAKE END 分隔标记')
+  const diagSample = join(SANDBOX, 'diag-rotate-sample.log')
+  writeFileSync(diagSample, 'x'.repeat(2048), 'utf8')
+  const rotated = st.rotateDiagFile(diagSample, 1024)
+  ok(rotated === true && !existsSync(diagSample) && existsSync(diagSample + '.prev') && statSync(diagSample + '.prev').size === 2048,
+    'rotateDiagFile 超限后原子轮转为 .prev（2048 字节）')
+  writeFileSync(diagSample, 'small', 'utf8')
+  ok(st.rotateDiagFile(diagSample, 1024) === false && existsSync(diagSample),
+    '未超限文件不被 rotateDiagFile 误切走')
+}
+
+/* ── ⑱ P1：writeJson 原子写 + life_tell 并发合并 state.json ──────────────────── */
+head('⑱ P1：writeJson 无 .tmp 残留 & life_tell 发通知期间不覆盖宿主对 state.json 的并发更新')
+{
+  const tmpLeftovers = readdirSync(PLUGIN_HOME).filter((n) => n.endsWith('.tmp'))
+  ok(tmpLeftovers.length === 0, '家目录没有遗留 .tmp 临时文件（' + tmpLeftovers.length + ' 个）')
+
+  // 启一个本地 mock HTTP 桥：收到请求后先把盘上的 state.json 改掉，再回 200
+  const srv = http.createServer((req, res) => {
+    try {
+      const cur = stateNow()
+      writeFileSync(files.stateFile, JSON.stringify({
+        ...cur,
+        wakesToday: Number(cur.wakesToday || 0) + 2,
+        lastFired: { ...cur.lastFired, 'concurrent-race': todayKey + 'T11:11+09:00' },
+      }, null, 2), 'utf8')
+    } catch { /* ignore */ }
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('ok')
+  })
+  await new Promise((resolveListen) => srv.listen(0, '127.0.0.1', resolveListen))
+  const port = srv.address().port
+  const keepBridge = process.env.SHENJING_BRIDGE
+  const keepPhone = process.env.SHENJING_PHONE_BRIDGE
+  const keepHdr = process.env.SHENJING_BRIDGE_HEADERS
+  const tellTimers = []
+  try {
+    process.env.SHENJING_BRIDGE = 'http://127.0.0.1:' + port
+    process.env.SHENJING_PHONE_BRIDGE = join(SANDBOX, 'no-phone-bridge.json')
+    process.env.SHENJING_BRIDGE_HEADERS = join(SANDBOX, 'no-headers')
+    const stBeforeTell = stateNow()
+    writeFileSync(files.stateFile, JSON.stringify({ ...stBeforeTell, proactiveToday: 0, lastProactiveAt: null }, null, 2), 'utf8')
+    const wakesBeforeTell = stateNow().wakesToday
+
+    // 用独立 apply（配置 silenceStart=silenceEnd=00:00）保证任意时段都能真实走完发送+回写合并
+    const tellTools = []
+    const tellCtx = {
+      ...fakeCtx,
+      tools: { register: (t) => { tellTools.push(t); return t } },
+      setInterval: (fn, ms) => { const t = setInterval(fn, ms); tellTimers.push(t); return t },
+    }
+    mod.apply(tellCtx, { silenceStart: '00:00', silenceEnd: '00:00', phoneNotifyTimeoutMs: 2000 })
+    for (const t of tellTimers) { try { clearInterval(t) } catch { /* 已停 */ } }
+    const tellTool = tellTools.find((t) => t.name === 'life_tell')
+    const res = await tellTool.execute({ title: '测试', text: '并发合并验证消息' }, {})
+    const afterTell = stateNow()
+    ok(res.ok === true && afterTell.proactiveToday === 1 && typeof afterTell.lastProactiveAt === 'string',
+      'life_tell 通过 mock 桥发送成功并记 proactiveToday=1', JSON.stringify(res))
+    ok(afterTell.wakesToday === wakesBeforeTell + 2 && afterTell.lastFired?.['concurrent-race'] === todayKey + 'T11:11+09:00',
+      'life_tell 重读合并最新 state.json，完整保留发信期间宿主的并发更新（wakesToday=' + afterTell.wakesToday + '）',
+      JSON.stringify(afterTell))
+    writeFileSync(files.stateFile, JSON.stringify({ ...afterTell, proactiveToday: 0, lastProactiveAt: null }, null, 2), 'utf8')
+  } finally {
+    for (const t of tellTimers) { try { clearInterval(t) } catch { /* 已停 */ } }
+    await new Promise((r) => srv.close(r))
+    if (keepBridge === undefined) delete process.env.SHENJING_BRIDGE
+    else process.env.SHENJING_BRIDGE = keepBridge
+    if (keepPhone === undefined) delete process.env.SHENJING_PHONE_BRIDGE
+    else process.env.SHENJING_PHONE_BRIDGE = keepPhone
+    if (keepHdr === undefined) delete process.env.SHENJING_BRIDGE_HEADERS
+    else process.env.SHENJING_BRIDGE_HEADERS = keepHdr
+  }
+}
+
+/* ── ⑲ P1：oldestLoopDays 精确计算 & loops / silence 调度落地 ──────────────── */
+head('⑲ P1：oldestLoopDays 按条目日期/firstSeen 计算，且 loops / quiet 接入 dueClockEntry')
+{
+  const refNow = new Date(2026, 11, 1, 14, 0, 0)
+  const dated5d = '2026-11-26 14:00'
+  ok(st.extractLoopTimestampMs('某件待办（' + dated5d + '）', refNow.getTime()) !== null, 'extractLoopTimestampMs 能提取条目内 YYYY-MM-DD HH:MM')
+  ok(st.extractLoopTimestampMs('未来（2099-01-01）', refNow.getTime()) === null, 'extractLoopTimestampMs 忽略未来日期')
+  ok(st.extractLoopTimestampMs('无效（2026-02-31）', refNow.getTime()) === null, 'extractLoopTimestampMs 忽略无效日历日')
+
+  const sampleItems = [
+    { line: 1, done: false, text: '旧待办（' + dated5d + '）：五天前留下的' },
+    { line: 2, done: false, text: '无日期新待办' },
+  ]
+  const daysGot = st.oldestLoopDays(sampleItems, refNow.getTime(), { now: refNow })
+  ok(daysGot === 5, '即使 open_loops.md mtime=now，oldestLoopDays 仍算出 5 天（实际 ' + daysGot + '）')
+
+  const sync1 = st.syncLoopFirstSeen({}, sampleItems, new Date(refNow.getTime() - 48 * 3600_000), refNow.getTime() - 48 * 3600_000)
+  const sync2 = st.syncLoopFirstSeen(sync1.map, sampleItems, refNow, refNow.getTime())
+  ok(!sync2.changed && Object.keys(sync2.map).length === 1, '无日期未完成项保留首次发现时间且不重复写盘')
+  const undatedDays = st.oldestLoopDays([{ line: 2, done: false, text: '无日期新待办' }], refNow.getTime(), { now: refNow, firstSeen: sync2.map })
+  ok(undatedDays === 2, '无日期条目在文件重改后仍保留 firstSeen 年龄（2 天，实际 ' + undatedDays + '）')
+
+  // dueClockEntry 调度 loops & silence（含冷却与 null 安全）
+  const entries = st.defaultClock()
+  const allClocksFired = {
+    morning: st.localIso(new Date(2026, 11, 1, 8, 0)),
+    noon: st.localIso(new Date(2026, 11, 1, 13, 0)),
+    night: st.localIso(new Date(2026, 11, 1, 21, 30)),
+  }
+  const lateNow = new Date(2026, 11, 1, 22, 0)
+  const dLoop = st.dueClockEntry(entries, lateNow, allClocksFired, { openLoopsCount: 1, oldestLoopHours: 30, hoursSinceTalk: null })
+  ok(dLoop.due === true && dLoop.entry?.id === 'loops' && dLoop.why.startsWith('loop:loops@30h'),
+    'clock 全跑完且待办 >=24h 时触发 loop 条目（' + dLoop.why + '）')
+  const dLoopCd = st.dueClockEntry(entries, lateNow, { ...allClocksFired, loops: st.localIso(new Date(2026, 11, 1, 20, 0)) }, { openLoopsCount: 1, oldestLoopHours: 30, hoursSinceTalk: null })
+  ok(dLoopCd.due === false, 'loops 在 24h 冷却期内不重复触发（且 hoursSinceTalk=null 时不误触发 quiet）')
+  const dQuiet = st.dueClockEntry(entries, lateNow, { ...allClocksFired, loops: st.localIso(new Date(2026, 11, 1, 20, 0)) }, { openLoopsCount: 1, oldestLoopHours: 30, hoursSinceTalk: 40 })
+  ok(dQuiet.due === true && dQuiet.entry?.id === 'quiet' && dQuiet.why.startsWith('silence:quiet@40h'),
+    '距上次对话 >=36h 时触发 silence 条目（' + dQuiet.why + '）')
+  const dQuietCd = st.dueClockEntry(entries, lateNow, { ...allClocksFired, loops: st.localIso(new Date(2026, 11, 1, 20, 0)), quiet: st.localIso(new Date(2026, 11, 1, 10, 0)) }, { openLoopsCount: 1, oldestLoopHours: 30, hoursSinceTalk: 40 })
+  ok(dQuietCd.due === false, 'quiet 在 48h 冷却期内不重复触发')
+
+  // readLastUserTalkMs 过滤唤醒会话 / subagent / blank，仅采信真实用户对话
+  const talkHome = join(SANDBOX, 'talk-dsh-home')
+  const talkCache = join(talkHome, 'storages', 'session_projcache', 'sessions')
+  mkdirSync(talkCache, { recursive: true })
+  const t40h = Date.now() - 40 * 3600_000
+  const t1h = Date.now() - 1 * 3600_000
+  const writeProjCache = (fname, cwd, lastPromptAt, extra = {}) => {
+    writeFileSync(join(talkCache, fname), JSON.stringify({
+      version: 7,
+      record: {
+        identity: { cwd, origin: extra.origin || 'user' },
+        rows: {
+          subagent: { val: extra.subagent || {} },
+          sessionListMetadata: { val: { blank: Boolean(extra.blank), lastPromptAt } },
+        },
+      },
+    }), 'utf8')
+  }
+  writeProjCache('session-wake-ignore.json', PLUGIN_HOME, t1h)
+  writeProjCache('session-sub-ignore.json', '/root/workspace', t1h, { origin: 'subagent' })
+  writeProjCache('session-blank-ignore.json', '/root/workspace', t1h, { blank: true })
+  writeProjCache('session-real-user.json', '/root/workspace', t40h)
+  const gotTalkMs = st.readLastUserTalkMs(talkHome, { excludeCwds: [PLUGIN_HOME] })
+  ok(gotTalkMs === t40h, 'readLastUserTalkMs 过滤唤醒/子智能体/空白会话后准确返回真实发言时间')
+}
+
+/* ── ⑳ P1：activityMark() 覆盖 discoveries/ 等目录且忽略心跳 ────────────────── */
+head('⑳ P1：只写 discoveries/ 也算 activity，写心跳不算 activity')
+{
+  const markBefore = life.activityMark()
+  writeFileSync(join(PLUGIN_HOME, 'heartbeat-tick.json'), JSON.stringify({ at: st.localIso(), pid: process.pid }), 'utf8')
+  const markAfterBeat = life.activityMark()
+  ok(JSON.stringify(markBefore) === JSON.stringify(markAfterBeat), '写 heartbeat-tick.json 不触发 activityMark 变化')
+
+  await call('life_clock', { action: 'add', id: 'disc-check', when: '23:57', note: '自检用：验 discoveries 判定 activity' })
+  writeFileSync(join(PLUGIN_HOME, 'mode-discovery'), '1', 'utf8')
+  const wakesBeforeDisc = stateNow().wakesToday
+  writeFileSync(files.stateFile, JSON.stringify({ ...stateNow(), wakesToday: 1, stretch: 2.25, idleStreak: 2, lastWakeAt: new Date(at(23, 57).getTime() - 10 * 3600_000).toISOString() }, null, 2), 'utf8')
+  const rDisc = life.tick(at(23, 57))
+  ok(rDisc.ran === true, '23:57 discoveries 测试跳起跑（' + rDisc.why + '）')
+  ok(await waitFor(() => !life.isRoundInFlight() && stateNow().wakesToday === 2, 6000), 'discoveries 测试轮结算完成')
+  ok(stateNow().lastWakeResult === 'activity' && stateNow().stretch === 1 && stateNow().idleStreak === 0,
+    '只写 discoveries/ 也被判为 activity 并恢复 stretch=1', JSON.stringify(stateNow()))
+  rmSync(join(PLUGIN_HOME, 'mode-discovery'), { force: true })
+}
+
+/* ── ㉑ P2：ctx.setInterval disposer 清理 & notifyPhoneMcp 提前断开快速返回 ───── */
+head('㉑ P2：定时器 disposer 卸载清理 & notifyPhoneMcp 对端提前关闭立刻失败')
+{
+  if (IS_WAKE_CHILD) {
+    ok(true, '定时器 disposer 卸载：(唤醒子进程不起表，跳过)')
+  } else {
+    let disposed = 0
+    const cleanups = []
+    const dCtx = {
+      ...fakeCtx,
+      tools: { register: () => ({}) },
+      interval: undefined,
+      setInterval: () => () => { disposed += 1 },
+      effect: (fn) => { const c = fn(); if (typeof c === 'function') cleanups.push(c); return c },
+    }
+    mod.apply(dCtx, {})
+    for (const c of cleanups) { try { c() } catch { /* ignore */ } }
+    ok(disposed === 1, 'effect 卸载时调用了 ctx.setInterval 返回的 disposer 函数（disposed=' + disposed + '）')
+  }
+
+  // notifyPhoneMcp：服务端接上即 end()，必须在远小于 5s 超时内返回失败
+  const sockFile = join(SANDBOX, 'early-close.sock')
+  try { rmSync(sockFile, { force: true }) } catch { /* ignore */ }
+  const mcpSrv = net.createServer((s) => { s.end() })
+  await new Promise((r) => mcpSrv.listen(sockFile, r))
+  const bridgeCfgFile = join(SANDBOX, 'early-bridge.json')
+  writeFileSync(bridgeCfgFile, JSON.stringify({ socketPath: sockFile, token: 't' }), 'utf8')
+  const keepPhone = process.env.SHENJING_PHONE_BRIDGE
+  process.env.SHENJING_PHONE_BRIDGE = bridgeCfgFile
+  try {
+    const t0 = Date.now()
+    const mcpRes = await life.notifyPhoneMcp('title', 'body', { timeoutMs: 5000 })
+    const elapsed = Date.now() - t0
+    ok(mcpRes.ok === false && elapsed < 1500,
+      'notifyPhoneMcp 在对端提前断开时立即失败而非干等超时（' + elapsed + 'ms，error=' + mcpRes.error + '）')
+  } finally {
+    if (keepPhone === undefined) delete process.env.SHENJING_PHONE_BRIDGE
+    else process.env.SHENJING_PHONE_BRIDGE = keepPhone
+    await new Promise((r) => mcpSrv.close(r))
+    try { rmSync(sockFile, { force: true }) } catch { /* ignore */ }
+  }
+}
+
+/* ── ㉒ P2：life_wake 默认只返回未完成 loops & pruneWakeSessions 按目录清理 ────── */
+head('㉒ P2：life_wake 默认仅返回未完成项（保留原 index）& 清理超额唤醒会话')
+{
+  const addDoneRes = await call('life_loops', { action: 'add', text: '自检用：马上标完成的一条' })
+  ok(addDoneRes.ok === true, '添加待标完成条目')
+  const listAll0 = await call('life_loops', { action: 'list' })
+  const targetDone = listAll0.items.find((it) => it.text === '自检用：马上标完成的一条')
+  await call('life_loops', { action: 'done', index: targetDone.index })
+  const listAll = await call('life_loops', { action: 'list' })
+  const listOpenOnly = await call('life_loops', { action: 'list', onlyOpen: true })
+  ok(listOpenOnly.items.every((it) => !it.done) && listOpenOnly.items.length === listOpenOnly.open,
+    'life_loops list(onlyOpen=true) 只返回未完成项')
+
+  const wpDefault = await call('life_wake', { reason: 'open-only-check' })
+  const wpAll = await call('life_wake', { reason: 'include-done-check', includeDone: true })
+  const firstOpenFromWake = wpDefault.loops.items[0]
+  const matchInList = listAll.items.find((it) => it.index === firstOpenFromWake?.index)
+  ok(wpDefault.loops.includeDone === false && wpDefault.loops.items.every((it) => !it.done) && wpDefault.loops.done >= 1,
+    'life_wake 默认过滤已完成条目且保留 done/total 统计')
+  ok(Boolean(firstOpenFromWake) && matchInList?.text === firstOpenFromWake.text,
+    'life_wake 默认返回的 item.index 与 life_loops list 原始 index 一致')
+  ok(wpAll.loops.includeDone === true && wpAll.loops.items.length === wpAll.loops.total && wpAll.loops.total === listAll.items.length,
+    'life_wake(includeDone=true) 返回全量条目')
+
+  // pruneWakeSessions：构造 25 个唤醒会话 + 1 个其他工作区会话
+  const sessBase = join(HOME, 'sessions')
+  const wakeProj = join(sessBase, st.projectKeyForSession(PLUGIN_HOME))
+  const otherProj = join(sessBase, st.projectKeyForSession('/root/workspace'))
+  const cacheDir = join(HOME, 'storages', 'session_projcache', 'sessions')
+  mkdirSync(wakeProj, { recursive: true })
+  mkdirSync(otherProj, { recursive: true })
+  mkdirSync(cacheDir, { recursive: true })
+  const oldestIds = []
+  for (let i = 1; i <= 25; i++) {
+    const id = 'session-00000000-0000-4000-8000-' + String(i).padStart(12, '0')
+    const d = join(wakeProj, id)
+    mkdirSync(d, { recursive: true })
+    writeFileSync(join(d, 'session.v4.jsonl'), '{}', 'utf8')
+    writeFileSync(join(cacheDir, id + '.json'), '{}', 'utf8')
+    // 用 utimesSync 或顺序 mtime：这里直接用 fs.utimesSync 精确控制先后
+    if (i <= 5) oldestIds.push(id)
+  }
+  const { utimesSync } = await import('node:fs')
+  const baseTime = Date.now() - 3600_000
+  for (let i = 1; i <= 25; i++) {
+    const id = 'session-00000000-0000-4000-8000-' + String(i).padStart(12, '0')
+    const ts = new Date(baseTime + i * 1000)
+    utimesSync(join(wakeProj, id), ts, ts)
+    utimesSync(join(wakeProj, id, 'session.v4.jsonl'), ts, ts)
+  }
+  const otherSessDir = join(otherProj, 'session-99999999-9999-4999-8999-000000000001')
+  mkdirSync(otherSessDir, { recursive: true })
+  const pruneRes = life.pruneWakeSessionsNow({ retain: 20, minAgeMs: 0 })
+  ok(pruneRes.pruned === 5 && pruneRes.kept === 20 && pruneRes.total === 25,
+    'pruneWakeSessions 清理超额 5 个会话并保留最近 20 个', JSON.stringify(pruneRes))
+  ok(oldestIds.every((id) => !existsSync(join(wakeProj, id)) && !existsSync(join(cacheDir, id + '.json'))),
+    '被清理的 5 个最旧会话及其 session_projcache 均已同步移除')
+  ok(existsSync(otherSessDir), '非唤醒工作区的其他会话目录丝毫未受影响')
+}
+
+/* ── ㉓ P2：Config / resolvePluginConfig & maybeDailyBackup 退出/超时保护 ────── */
+head('㉓ P2：Config schema 导出与钳制 & maybeDailyBackup 日志与超时保护')
+{
+  ok(Boolean(mod.Config) && typeof mod.Config === 'function', '导出了 Schemastery Config schema')
+  const clamped = st.resolvePluginConfig({ wakeTimeoutMinutes: 999, retainWakeSessions: -5, silenceStart: 'invalid' }, {})
+  ok(clamped.wakeTimeoutMinutes === 120 && clamped.retainWakeSessions === 0 && clamped.silenceStart === '00:00' && clamped.headlessProfile === 'headless',
+    'resolvePluginConfig 对异常配置值安全钳制并回退合法默认', JSON.stringify(clamped))
+
+  const syncTestDir = join(SANDBOX, 'sync-test')
+  mkdirSync(syncTestDir, { recursive: true })
+  const lastFile = join(syncTestDir, 'last-run.json')
+  const okScript = join(syncTestDir, 'ok.sh')
+  const failScript = join(syncTestDir, 'fail.sh')
+  const hangScript = join(syncTestDir, 'hang.sh')
+  writeFileSync(okScript, 'exit 0\n', 'utf8')
+  writeFileSync(failScript, 'exit 3\n', 'utf8')
+  writeFileSync(hangScript, 'sleep 30\n', 'utf8')
+
+  const pOffOk = readFileSync(files.pluginLogFile, 'utf8').length
+  const b1 = life.maybeDailyBackup(new Date(), { script: okScript, lastFile, intervalMs: 0, timeoutMs: 2000 })
+  ok(b1.started === true && await waitFor(() => !life.isBackupInFlight(), 4000), '备份正常脚本运行并复位 backupInFlight')
+  ok(readFileSync(files.pluginLogFile, 'utf8').slice(pOffOk).includes('exit=0'), 'plugin.log 记录备份退出码 exit=0')
+
+  const pOffFail = readFileSync(files.pluginLogFile, 'utf8').length
+  const b2 = life.maybeDailyBackup(new Date(), { script: failScript, lastFile, intervalMs: 0, timeoutMs: 2000 })
+  ok(b2.started === true && await waitFor(() => !life.isBackupInFlight(), 4000), '备份失败脚本运行并复位 backupInFlight')
+  ok(readFileSync(files.pluginLogFile, 'utf8').slice(pOffFail).includes('exit=3'), 'plugin.log 记录备份失败退出码 exit=3')
+
+  const pOffHang = readFileSync(files.pluginLogFile, 'utf8').length
+  const b3 = life.maybeDailyBackup(new Date(), { script: hangScript, lastFile, intervalMs: 0, timeoutMs: 250 })
+  ok(b3.started === true && await waitFor(() => !life.isBackupInFlight(), 4000), '备份超时后掐掉并复位 backupInFlight')
+  ok(readFileSync(files.pluginLogFile, 'utf8').slice(pOffHang).includes('已中止'), 'plugin.log 记录备份超时中止提示')
+}
 
 /* ── 收尾 ────────────────────────────────────────────────────────────────── */
 for (const t of timers) { try { clearInterval(t) } catch { /* 已经停了 */ } }

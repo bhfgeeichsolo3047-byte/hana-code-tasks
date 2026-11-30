@@ -9,7 +9,7 @@
  *   当字符串用 ⇒ 路径变成"函数源码 + /shenjing-life" ⇒ mkdir ENOENT ⇒ apply 抛错 ⇒ 插件不激活。
  * ============================================================================
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, statSync, renameSync, unlinkSync, rmSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 
@@ -27,6 +27,15 @@ export const MAX_WAKES_PER_DAY = 6
 export const IDLE_STREAK_TO_STRETCH = 3
 /** 降频上限（间隔最多 ×4） */
 export const MAX_STRETCH = 4
+
+/** 可配置运行参数的默认值 */
+export const DEFAULT_WAKE_TIMEOUT_MIN = 20
+export const DEFAULT_DIAG_LOG_MAX_MB = 2
+export const DEFAULT_DIAG_MAX_BYTES = DEFAULT_DIAG_LOG_MAX_MB * 1024 * 1024
+export const DEFAULT_RETAIN_WAKE_SESSIONS = 20
+export const DEFAULT_BACKUP_INTERVAL_HOURS = 20
+export const DEFAULT_BACKUP_TIMEOUT_MIN = 15
+export const DEFAULT_PHONE_NOTIFY_TIMEOUT_MS = 8000
 
 /** 旧线（小鲸档案那条）—— 绑定在**档案**上的路径：open_loops.md 在书桌上，不在器官里
  *
@@ -83,8 +92,35 @@ export function readJson(file, fallback, onError = null) {
     return fallback
   }
 }
+export function writeFileAtomic(file, content) {
+  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  try {
+    writeFileSync(tmp, content, 'utf8')
+    renameSync(tmp, file)
+  } catch {
+    try { unlinkSync(tmp) } catch { /* 忽略临时文件清理失败 */ }
+    writeFileSync(file, content, 'utf8')
+  }
+}
 export function writeJson(file, value) {
-  writeFileSync(file, JSON.stringify(value, null, 2) + '\n', 'utf8')
+  writeFileAtomic(file, JSON.stringify(value, null, 2) + '\n')
+}
+/**
+ * 排障流水（plugin.log / wake-run.log）超限轮转：只保留一份 .prev，绝不触碰 log/*.jsonl。
+ */
+export function rotateDiagFile(file, maxBytes = DEFAULT_DIAG_MAX_BYTES) {
+  try {
+    const limit = Number(maxBytes)
+    if (!Number.isFinite(limit) || limit <= 0) return false
+    const size = statSync(file).size
+    if (!Number.isFinite(size) || size < limit) return false
+    const prev = file + '.prev'
+    try { unlinkSync(prev) } catch { /* 旧归档不存在时忽略 */ }
+    renameSync(file, prev)
+    return true
+  } catch {
+    return false
+  }
 }
 /**
  * 日志**只走这一条路**：appendFileSync。
@@ -281,9 +317,62 @@ export function applyIdleStretch(prev, result) {
 }
 
 /** 乘完 stretch 之后的最小间隔（分钟） */
-export function gapMinutes(stretch) {
+export function gapMinutes(stretch, baseGapMin = BASE_GAP_MIN) {
   const s = Number(stretch)
-  return BASE_GAP_MIN * (Number.isFinite(s) && s >= 1 ? s : 1)
+  const base = Number.isFinite(Number(baseGapMin)) && Number(baseGapMin) > 0 ? Number(baseGapMin) : BASE_GAP_MIN
+  return base * (Number.isFinite(s) && s >= 1 ? s : 1)
+}
+
+function unwrapCfgValue(v) {
+  return (v && typeof v === 'object' && typeof v.get === 'function') ? v.get() : v
+}
+function clampCfgInt(v, lo, hi, fallback) {
+  const raw = unwrapCfgValue(v)
+  if (raw === undefined || raw === null || raw === '') return fallback
+  const n = Math.floor(Number(raw))
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(lo, Math.min(hi, n))
+}
+
+/** 规范化并钳制插件配置（支持 Cosmokit Volatile 包装值与环境变量覆盖） */
+export function resolvePluginConfig(raw = {}, env = process.env) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const headlessProfile = String(env?.SHENJING_HEADLESS_PROFILE || unwrapCfgValue(src.headlessProfile) || 'headless').trim() || 'headless'
+  const hostProfile = String(env?.SHENJING_HOST_PROFILE || unwrapCfgValue(src.hostProfile) || 'web').trim() || 'web'
+  const wakeTimeoutMinutes = clampCfgInt(src.wakeTimeoutMinutes, 1, 120, DEFAULT_WAKE_TIMEOUT_MIN)
+  const sMinRaw = parseHhmm(unwrapCfgValue(src.silenceStart))
+  const eMinRaw = parseHhmm(unwrapCfgValue(src.silenceEnd))
+  const silenceStartMin = sMinRaw !== null ? sMinRaw : SILENCE_START_MIN
+  const silenceEndMin = eMinRaw !== null ? eMinRaw : SILENCE_END_MIN
+  const silenceStart = hhmmOf(silenceStartMin)
+  const silenceEnd = hhmmOf(silenceEndMin)
+  const maxWakesPerDay = clampCfgInt(src.maxWakesPerDay, 1, 24, MAX_WAKES_PER_DAY)
+  const baseGapMinutes = clampCfgInt(src.baseGapMinutes, 10, 720, BASE_GAP_MIN)
+  const diagLogMaxMB = clampCfgInt(src.diagLogMaxMB, 1, 50, DEFAULT_DIAG_LOG_MAX_MB)
+  const retainWakeSessions = clampCfgInt(src.retainWakeSessions, 0, 500, DEFAULT_RETAIN_WAKE_SESSIONS)
+  const backupIntervalHours = clampCfgInt(src.backupIntervalHours, 1, 168, DEFAULT_BACKUP_INTERVAL_HOURS)
+  const backupTimeoutMinutes = clampCfgInt(src.backupTimeoutMinutes, 1, 60, DEFAULT_BACKUP_TIMEOUT_MIN)
+  const phoneNotifyTimeoutMs = clampCfgInt(src.phoneNotifyTimeoutMs, 1000, 60000, DEFAULT_PHONE_NOTIFY_TIMEOUT_MS)
+  return {
+    headlessProfile,
+    hostProfile,
+    wakeTimeoutMinutes,
+    wakeTimeoutMs: wakeTimeoutMinutes * 60_000,
+    silenceStart,
+    silenceEnd,
+    silenceStartMin,
+    silenceEndMin,
+    maxWakesPerDay,
+    baseGapMinutes,
+    diagLogMaxMB,
+    diagMaxBytes: diagLogMaxMB * 1024 * 1024,
+    retainWakeSessions,
+    backupIntervalHours,
+    backupIntervalMs: backupIntervalHours * 3600_000,
+    backupTimeoutMinutes,
+    backupTimeoutMs: backupTimeoutMinutes * 60_000,
+    phoneNotifyTimeoutMs,
+  }
 }
 
 /* ───────────────────────── clock.json ───────────────────────── */
@@ -329,21 +418,55 @@ export function writeClock(file, entries) {
 
 /* ───────────────────────── 唤醒闸门 ───────────────────────── */
 
+function cooldownActive(lastFired, id, nowMs, cooldownHours) {
+  const raw = lastFired && typeof lastFired === 'object' ? lastFired[id] : null
+  if (!raw) return false
+  const t = Date.parse(String(raw))
+  if (!Number.isFinite(t)) return false
+  return (nowMs - t) < cooldownHours * 3600_000
+}
+
 /**
  * 这一次"到点没到点"。
+ * 优先级：clock（定点） > loop（积压待办超过 minAgeHours） > silence（久未对话超过 afterHours）。
  * 注意：这里**不看**静默时段 —— 静默只禁发消息，不禁醒来（设计 v2 §9.3）。
  * @returns {{due: boolean, entry: object|null, why: string}}
  */
-export function dueClockEntry(entries, now = new Date(), lastFired = {}) {
+export function dueClockEntry(entries, now = new Date(), lastFired = {}, signals = {}) {
+  const list = Array.isArray(entries) ? entries : []
   const cur = minutesOfDay(now)
   const today = dayKey(now)
-  const clocks = (Array.isArray(entries) ? entries : [])
+  const nowMs = now instanceof Date ? now.getTime() : Date.now()
+  const clocks = list
     .filter((e) => String(e.kind || 'clock') === 'clock' && e.enabled !== false && parseHhmm(e.when) !== null)
     .sort((a, b) => parseHhmm(a.when) - parseHhmm(b.when))
   for (const e of clocks) {
     if (parseHhmm(e.when) > cur) continue                             // 还没到
     if (String(lastFired?.[e.id] || '').startsWith(today)) continue   // 今天这条已经跑过
     return { due: true, entry: e, why: 'clock:' + e.id + '@' + e.when }
+  }
+  for (const e of list) {
+    if (String(e.kind || '') !== 'loop' || e.enabled === false) continue
+    if ((Number(signals?.openLoopsCount) || 0) <= 0) continue
+    const oldestH = (signals?.oldestLoopHours === null || signals?.oldestLoopHours === undefined)
+      ? NaN
+      : Number(signals.oldestLoopHours)
+    const minAgeH = Number.isFinite(Number(e.minAgeHours)) && Number(e.minAgeHours) > 0 ? Number(e.minAgeHours) : 24
+    if (!Number.isFinite(oldestH) || oldestH < minAgeH) continue
+    const cdH = Number.isFinite(Number(e.cooldownHours)) && Number(e.cooldownHours) > 0 ? Number(e.cooldownHours) : 24
+    if (cooldownActive(lastFired, e.id, nowMs, cdH)) continue
+    return { due: true, entry: e, why: 'loop:' + e.id + '@' + Math.floor(oldestH) + 'h' }
+  }
+  for (const e of list) {
+    if (String(e.kind || '') !== 'silence' || e.enabled === false) continue
+    const talkH = (signals?.hoursSinceTalk === null || signals?.hoursSinceTalk === undefined)
+      ? NaN
+      : Number(signals.hoursSinceTalk)
+    const afterH = Number.isFinite(Number(e.afterHours)) && Number(e.afterHours) > 0 ? Number(e.afterHours) : 36
+    if (!Number.isFinite(talkH) || talkH < afterH) continue
+    const cdH = Number.isFinite(Number(e.cooldownHours)) && Number(e.cooldownHours) > 0 ? Number(e.cooldownHours) : 48
+    if (cooldownActive(lastFired, e.id, nowMs, cdH)) continue
+    return { due: true, entry: e, why: 'silence:' + e.id + '@' + Math.floor(talkH) + 'h' }
   }
   return { due: false, entry: null, why: '' }
 }
@@ -352,12 +475,18 @@ export function dueClockEntry(entries, now = new Date(), lastFired = {}) {
  * 节流：到点还得过两道闸（间隔 / 当天次数）。静默时段不在这两道里。
  * @returns {{ok: boolean, why: string, gap: number, wakesToday: number}}
  */
-export function throttleCheck(state, now = new Date()) {
+export function throttleCheck(state, now = new Date(), cfg = {}) {
   const st = state && typeof state === 'object' ? state : {}
   const today = dayKey(now)
   const wakes = st.day === today ? Number(st.wakesToday || 0) : 0
-  const gap = gapMinutes(st.stretch)
-  if (wakes >= MAX_WAKES_PER_DAY) return { ok: false, why: '今天已经醒过 ' + wakes + ' 次（上限 ' + MAX_WAKES_PER_DAY + '）', gap, wakesToday: wakes }
+  const maxWakes = Number.isFinite(Number(cfg?.maxWakesPerDay)) && Number(cfg.maxWakesPerDay) > 0
+    ? Number(cfg.maxWakesPerDay)
+    : MAX_WAKES_PER_DAY
+  const baseGap = Number.isFinite(Number(cfg?.baseGapMinutes)) && Number(cfg.baseGapMinutes) > 0
+    ? Number(cfg.baseGapMinutes)
+    : BASE_GAP_MIN
+  const gap = gapMinutes(st.stretch, baseGap)
+  if (wakes >= maxWakes) return { ok: false, why: '今天已经醒过 ' + wakes + ' 次（上限 ' + maxWakes + '）', gap, wakesToday: wakes }
   const last = Date.parse(String(st.lastWakeAt || ''))
   if (Number.isFinite(last)) {
     const mins = (now.getTime() - last) / 60000
@@ -367,12 +496,17 @@ export function throttleCheck(state, now = new Date()) {
 }
 
 /** 能不能主动发消息（设计 v2 §5 + §9.3）；返回 allowed + 为什么 */
-export function canSendMessage(state, now = new Date()) {
+export function canSendMessage(state, now = new Date(), cfg = {}) {
   const st = state && typeof state === 'object' ? state : {}
-  if (isSilentAt(minutesOfDay(now))) return { allowed: false, why: 'silent' }
+  const startMin = Number.isFinite(Number(cfg?.silenceStartMin)) ? Number(cfg.silenceStartMin) : SILENCE_START_MIN
+  const endMin = Number.isFinite(Number(cfg?.silenceEndMin)) ? Number(cfg.silenceEndMin) : SILENCE_END_MIN
+  const baseGap = Number.isFinite(Number(cfg?.baseGapMinutes)) && Number(cfg.baseGapMinutes) > 0
+    ? Number(cfg.baseGapMinutes)
+    : BASE_GAP_MIN
+  if (isSilentAt(minutesOfDay(now), startMin, endMin)) return { allowed: false, why: 'silent' }
   if (st.day === dayKey(now) && Number(st.proactiveToday || 0) >= 1) return { allowed: false, why: 'already-sent-today' }
   const last = Date.parse(String(st.lastProactiveAt || ''))
-  if (Number.isFinite(last) && (now.getTime() - last) / 60000 < gapMinutes(st.stretch)) {
+  if (Number.isFinite(last) && (now.getTime() - last) / 60000 < gapMinutes(st.stretch, baseGap)) {
     return { allowed: false, why: 'too-soon' }
   }
   return { allowed: true, why: '' }
@@ -433,14 +567,198 @@ export function parseLoops(text) {
   return items
 }
 export function openLoops(items) { return (Array.isArray(items) ? items : []).filter((i) => !i.done) }
-/** 最旧一条放了几天：open_loops.md 没有日期信息 ⇒ 用文件 mtime 近似（这就是"最旧一条几天了"的口径） */
-export function oldestLoopDays(items, fileMtimeMs) {
+export function loopItemKey(text) {
+  return String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 160)
+}
+/** 从待办文本提取最早的有效 YYYY-MM-DD[ HH:MM] 本地时间戳（忽略无效日期与未来日期） */
+export function extractLoopTimestampMs(text, nowMs = Date.now()) {
+  const s = String(text ?? '')
+  const re = /(?<![\d.])(\d{4})-(\d{2})-(\d{2})(?:[T\s]+(\d{1,2}):(\d{2}))?/g
+  let best = null
+  let m
+  while ((m = re.exec(s)) !== null) {
+    const y = Number(m[1])
+    const mo = Number(m[2])
+    const day = Number(m[3])
+    const hr = m[4] !== undefined ? Number(m[4]) : 0
+    const mi = m[5] !== undefined ? Number(m[5]) : 0
+    if (mo < 1 || mo > 12 || day < 1 || day > 31 || hr < 0 || hr > 23 || mi < 0 || mi > 59) continue
+    const d = new Date(y, mo - 1, day, hr, mi, 0, 0)
+    if (d.getFullYear() !== y || d.getMonth() !== mo - 1 || d.getDate() !== day || d.getHours() !== hr || d.getMinutes() !== mi) continue
+    const ts = d.getTime()
+    if (!Number.isFinite(ts) || ts > nowMs + 60_000) continue
+    if (best === null || ts < best) best = ts
+  }
+  return best
+}
+/** 维护无显式日期的未完成待办首次发现时间，并清理已完成/移除项 */
+export function syncLoopFirstSeen(prevMap, items, now = new Date(), fallbackMs = null) {
+  const prev = prevMap && typeof prevMap === 'object' && !Array.isArray(prevMap) ? prevMap : {}
+  const nowMs = now instanceof Date ? now.getTime() : Date.now()
+  const fbNum = Number(fallbackMs)
+  const seedMs = (Number.isFinite(fbNum) && fbNum > 0 && fbNum <= nowMs + 60_000) ? fbNum : nowMs
+  const seedIso = new Date(seedMs).toISOString()
+  const next = {}
+  for (const it of openLoops(items)) {
+    if (extractLoopTimestampMs(it.text, nowMs) !== null) continue
+    const key = loopItemKey(it.text)
+    if (!key || key in next) continue
+    const prevIso = prev[key]
+    const prevTs = typeof prevIso === 'string' ? Date.parse(prevIso) : NaN
+    next[key] = Number.isFinite(prevTs) && prevTs > 0 && prevTs <= nowMs + 60_000
+      ? new Date(prevTs).toISOString()
+      : seedIso
+  }
+  const prevKeys = Object.keys(prev)
+  const nextKeys = Object.keys(next)
+  let changed = prevKeys.length !== nextKeys.length
+  if (!changed) {
+    for (const k of nextKeys) {
+      if (prev[k] !== next[k]) { changed = true; break }
+    }
+  }
+  return { map: next, changed }
+}
+/** 最旧一条放了几天：优先用条目里的日期，其次首次发现时间，最后回退到 open_loops.md 的 mtime */
+export function oldestLoopDays(items, fileMtimeMs, opts = {}) {
   const open = openLoops(items)
   if (!open.length) return null
-  const t = Number(fileMtimeMs)
-  if (!Number.isFinite(t) || t <= 0) return null
-  return Number(((Date.now() - t) / 86400000).toFixed(2))
+  const nowMs = opts?.now instanceof Date ? opts.now.getTime() : (Number.isFinite(Number(opts?.now)) ? Number(opts.now) : Date.now())
+  const firstSeen = opts?.firstSeen && typeof opts.firstSeen === 'object' ? opts.firstSeen : null
+  const tFile = Number(fileMtimeMs)
+  const validFileMs = (Number.isFinite(tFile) && tFile > 0) ? tFile : null
+  let oldestMs = null
+  for (const it of open) {
+    let ts = extractLoopTimestampMs(it.text, nowMs)
+    if (ts === null && firstSeen) {
+      const seenIso = firstSeen[loopItemKey(it.text)]
+      const parsed = typeof seenIso === 'string' ? Date.parse(seenIso) : NaN
+      if (Number.isFinite(parsed) && parsed > 0 && parsed <= nowMs + 60_000) ts = parsed
+    }
+    if (ts === null) ts = validFileMs
+    if (ts !== null && (oldestMs === null || ts < oldestMs)) oldestMs = ts
+  }
+  if (oldestMs === null) return null
+  return Math.max(0, Number(((nowMs - oldestMs) / 86400000).toFixed(2)))
 }
 export function mtimeMs(file) {
   try { return statSync(file).mtimeMs } catch { return 0 }
+}
+
+/** 与 @deepseek-ai/dsh-session-persistence-jsonl 对齐的目录键编码 */
+export function projectKeyForSession(cwd) {
+  const raw = String(cwd ?? '')
+  if (!raw) throw new Error('cannot encode an empty project path')
+  let readable = ''
+  let separatorRun = false
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separatorRun) readable += '-'
+      separatorRun = true
+    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      readable += ch
+      separatorRun = false
+    } else {
+      readable += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+      separatorRun = false
+    }
+  }
+  return '--' + (readable.replace(/^-+/, '') || 'root').slice(0, 251) + '--'
+}
+
+/** 从 DSH 会话投影缓存读取最近一次真实用户发言时间戳（跳过唤醒/值班/子智能体/空白会话） */
+export function readLastUserTalkMs(dshHome, opts = {}) {
+  const home = String(dshHome ?? '').trim()
+  if (!home) return null
+  const nowMs = Number.isFinite(Number(opts?.nowMs)) ? Number(opts.nowMs) : Date.now()
+  const maxScan = Number.isFinite(Number(opts?.maxScan)) && Number(opts.maxScan) > 0 ? Number(opts.maxScan) : 30
+  const normPath = (p) => String(p ?? '').replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase()
+  const excludes = (Array.isArray(opts?.excludeCwds) ? opts.excludeCwds : []).map(normPath).filter(Boolean)
+  const isExcludedCwd = (cwd) => {
+    const n = normPath(cwd)
+    if (!n) return false
+    if (n === '/tmp' || n.startsWith('/tmp/')) return true
+    for (const ex of excludes) {
+      if (n === ex || n.startsWith(ex + '/')) return true
+    }
+    return false
+  }
+  const dir = join(home, 'storages', 'session_projcache', 'sessions')
+  let names = []
+  try { names = readdirSync(dir) } catch { return null }
+  const candidates = []
+  for (const f of names) {
+    if (!f.startsWith('session-') || !f.endsWith('.json')) continue
+    const full = join(dir, f)
+    try {
+      const st = statSync(full)
+      if (st.isFile()) candidates.push({ full, mtimeMs: st.mtimeMs })
+    } catch { /* 忽略单个文件 */ }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  let latest = null
+  for (const c of candidates.slice(0, maxScan)) {
+    let doc
+    try { doc = JSON.parse(readFileSync(c.full, 'utf8')) } catch { continue }
+    const id = doc?.record?.identity
+    const rows = doc?.record?.rows
+    if (!id || typeof id !== 'object') continue
+    if (id.origin === 'subagent') continue
+    if (rows?.subagent?.val?.descriptorSeen === true) continue
+    if (rows?.sessionListMetadata?.val?.blank === true) continue
+    if (isExcludedCwd(id.cwd)) continue
+    const lastPromptAt = Number(rows?.sessionListMetadata?.val?.lastPromptAt)
+    if (!Number.isFinite(lastPromptAt) || lastPromptAt <= 0 || lastPromptAt > nowMs + 60_000) continue
+    if (latest === null || lastPromptAt > latest) latest = lastPromptAt
+  }
+  return latest
+}
+
+/** 仅按唤醒工作目录保留最近 N 个 headless 单轮会话，清理更早的历史会话及对应投影缓存 */
+export function pruneWakeSessions({ dshHome, wakeCwd, retain = DEFAULT_RETAIN_WAKE_SESSIONS, minAgeMs = 5 * 60_000, nowMs = Date.now(), isLive = null } = {}) {
+  const home = String(dshHome ?? '').trim()
+  const cwd = String(wakeCwd ?? '').trim()
+  const keepCount = Math.floor(Number(retain))
+  if (!home || !cwd || !Number.isFinite(keepCount) || keepCount <= 0) {
+    return { pruned: 0, kept: 0, total: 0, prunedIds: [] }
+  }
+  let projDir
+  try { projDir = join(home, 'sessions', projectKeyForSession(cwd)) } catch { return { pruned: 0, kept: 0, total: 0, prunedIds: [] } }
+  let names = []
+  try { names = readdirSync(projDir) } catch { return { pruned: 0, kept: 0, total: 0, prunedIds: [] } }
+  const list = []
+  for (const id of names) {
+    if (!/^session-[A-Za-z0-9-]+$/.test(id)) continue
+    const dirPath = join(projDir, id)
+    try {
+      const st = statSync(dirPath)
+      if (!st.isDirectory()) continue
+      let latest = st.mtimeMs
+      try {
+        for (const child of readdirSync(dirPath)) {
+          try {
+            const cst = statSync(join(dirPath, child))
+            if (cst.mtimeMs > latest) latest = cst.mtimeMs
+          } catch { /* 忽略 */ }
+        }
+      } catch { /* 忽略 */ }
+      list.push({ id, dirPath, mtimeMs: latest })
+    } catch { /* 忽略 */ }
+  }
+  list.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const staleCutoff = nowMs - (Number.isFinite(Number(minAgeMs)) ? Number(minAgeMs) : 0)
+  const prunedIds = []
+  const cacheDir = join(home, 'storages', 'session_projcache', 'sessions')
+  for (const item of list.slice(keepCount)) {
+    if (item.mtimeMs > staleCutoff) continue
+    try { if (typeof isLive === 'function' && isLive(item.id) === true) continue } catch { continue }
+    try {
+      rmSync(item.dirPath, { recursive: true, force: true })
+      prunedIds.push(item.id)
+      try { unlinkSync(join(cacheDir, item.id + '.json')) } catch { /* 缓存可能本就不在 */ }
+    } catch { /* 删不掉留给下一轮 */ }
+  }
+  return { pruned: prunedIds.length, kept: list.length - prunedIds.length, total: list.length, prunedIds }
 }

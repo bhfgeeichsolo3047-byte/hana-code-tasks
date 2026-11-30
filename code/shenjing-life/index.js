@@ -23,10 +23,11 @@
  *    必填用属性上的 required: true，不是顶层 required 数组。
  * ============================================================================
  */
-import { loadHostDeps } from './lib/hostdeps.mjs'
+import { loadHostDeps } from './lib/hostdeps.mjs?v=2026-12-01-p0p2'
 
-// ⭐ defineTool 从**宿主那棵树**里取（拿不到就用本地等价实现）
+// ⭐ defineTool / schemastery 从**宿主那棵树**里取（拿不到就用本地等价实现 / 降级）
 const hostDeps = await loadHostDeps()
+const z = hostDeps.z
 const defineTool = hostDeps.defineTool
 
 import { spawn } from 'node:child_process'
@@ -36,18 +37,22 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { homedir, uptime as osUptime } from 'node:os'
 import {
-  stateDirOf, archiveDirOf, readJson, writeJson, appendLine,
+  stateDirOf, archiveDirOf, readJson, writeJson, writeFileAtomic, appendLine, rotateDiagFile,
   dayKey, localIso, minutesOfDay, parseHhmm, isSilentAt,
-  applyIdleStretch, gapMinutes, MAX_WAKES_PER_DAY,
+  applyIdleStretch, gapMinutes, BASE_GAP_MIN, MAX_WAKES_PER_DAY,
+  DEFAULT_WAKE_TIMEOUT_MIN, DEFAULT_DIAG_LOG_MAX_MB, DEFAULT_RETAIN_WAKE_SESSIONS,
+  DEFAULT_BACKUP_INTERVAL_HOURS, DEFAULT_BACKUP_TIMEOUT_MIN, DEFAULT_PHONE_NOTIFY_TIMEOUT_MS,
+  resolvePluginConfig,
   defaultClock, isBuiltinEntry, normalizeEntry, readClock, writeClock,
   dueClockEntry, throttleCheck, canSendMessage, validateReason, nextMind,
-  parseLoops, openLoops, oldestLoopDays, mtimeMs,
+  parseLoops, openLoops, oldestLoopDays, syncLoopFirstSeen, mtimeMs,
   clockAnomalies, clockAnomalyLine, rememberKeys,
-} from './lib/state.mjs'
+  readLastUserTalkMs, pruneWakeSessions,
+} from './lib/state.mjs?v=2026-12-01-p0p2'
 import {
   readClientDefaultModel, checkHeadlessProvider, writeHeadlessOverlay,
   formatModelTag, diagnoseWakeFailure,
-} from './lib/model.mjs'
+} from './lib/model.mjs?v=2026-12-01-p0p2'
 
 export const name = 'shenjing-life'
 // ⭐ 'tools' 是 ctx.tools.register 要的；'timer' 是 ctx.setInterval 要的 ——
@@ -55,6 +60,23 @@ export const name = 'shenjing-life'
 //    （2026-10-24 第一次装上去就撞了：plugin.log 写着"定时器没起来：cannot get property \"timer\" without inject"，
 //     表现是插件全好、就是永远不醒）。下面 startTimer 里另外还兜了一层全局 setInterval。
 export const inject = ['tools', 'timer']
+
+// ⚠️ 所有配置均带默认值，且不做 schema 级硬范围校验（由 resolvePluginConfig 在读取时钳制），
+//    避免个别字段填偏导致 Cordis 拒绝激活整条插件。
+export const Config = !z ? undefined : z.object({
+  headlessProfile: z.string().default('headless').description('唤醒子进程使用的 headless profile 名称').extra('volatile', true),
+  hostProfile: z.string().default('web').description('无服务上下文时兜底读取默认模型的宿主 profile 名称').extra('volatile', true),
+  wakeTimeoutMinutes: z.natural().default(DEFAULT_WAKE_TIMEOUT_MIN).description('单轮唤醒看门狗超时（分钟，1–120）').extra('volatile', true),
+  silenceStart: z.string().default('00:00').description('静默时段开始（HH:MM，只禁发消息，不禁唤醒）').extra('volatile', true),
+  silenceEnd: z.string().default('07:30').description('静默时段结束（HH:MM）').extra('volatile', true),
+  maxWakesPerDay: z.natural().default(MAX_WAKES_PER_DAY).description('每日最多定时唤醒次数（1–24）').extra('volatile', true),
+  baseGapMinutes: z.natural().default(BASE_GAP_MIN).description('两次唤醒基础最小间隔（分钟，10–720）').extra('volatile', true),
+  diagLogMaxMB: z.natural().default(DEFAULT_DIAG_LOG_MAX_MB).description('plugin.log 与 wake-run.log 单个排障流水轮转上限（MB，1–50；不影响 append-only 的 log/*.jsonl）').extra('volatile', true),
+  retainWakeSessions: z.natural().default(DEFAULT_RETAIN_WAKE_SESSIONS).description('保留最近多少个 headless 唤醒会话（0 表示不清理）').extra('volatile', true),
+  backupIntervalHours: z.natural().default(DEFAULT_BACKUP_INTERVAL_HOURS).description('每日档案备份最小间隔（小时，1–168）').extra('volatile', true),
+  backupTimeoutMinutes: z.natural().default(DEFAULT_BACKUP_TIMEOUT_MIN).description('单次档案备份子进程超时保护（分钟，1–60）').extra('volatile', true),
+  phoneNotifyTimeoutMs: z.natural().default(DEFAULT_PHONE_NOTIFY_TIMEOUT_MS).description('单次手机通知（MCP/HTTP）超时（毫秒，1000–60000）').extra('volatile', true),
+})
 
 /** 三问模板（设计 v2 §4）。允许三问全"没有"，也允许不写 —— 这句必须原样带着 */
 export const THREE_QUESTIONS = [
@@ -88,11 +110,13 @@ export function apply(ctx, config) {
   const beatGaps = join(stateDir, 'heartbeat-tick-gaps.log')
   const overlayFile = join(stateDir, 'headless-overlay.yml')
   const wakeLogFile = join(stateDir, 'wake-run.log')
+  const pluginLogFile = join(stateDir, 'plugin.log')
   const dshHomeDir = dirname(stateDir)
-  const headlessProfileName = () => String(process.env.SHENJING_HEADLESS_PROFILE || 'headless').trim() || 'headless'
+  const getCfg = () => resolvePluginConfig(config)
+  const headlessProfileName = () => getCfg().headlessProfile
   const resolveWakeModel = () => readClientDefaultModel(ctx, {
     dshHome: dshHomeDir,
-    hostProfile: String(process.env.SHENJING_HOST_PROFILE || 'web').trim() || 'web',
+    hostProfile: getCfg().hostProfile,
   })
   const readNewLogTail = (file, fromOffset, maxBytes = 65536) => {
     let fd
@@ -113,7 +137,10 @@ export function apply(ctx, config) {
   /* ── 1. 最小的 IO 层：每个都可能失败，一个都不许把异常放出去 ── */
   const logLine = (msg) => {
     // plugin.log 是**排障流水**；log/*.jsonl 才是"我每次醒来的历史"（设计 v2 §6 钉的是后者）
-    try { appendFileSync(join(stateDir, 'plugin.log'), localIso() + '  ' + msg + '\n', 'utf8') } catch { /* 写不进去也不致命 */ }
+    try {
+      rotateDiagFile(pluginLogFile, getCfg().diagMaxBytes)
+      appendFileSync(pluginLogFile, localIso() + '  ' + msg + '\n', 'utf8')
+    } catch { /* 写不进去也不致命 */ }
     try { ctx?.logger?.info?.('[shenjing-life] ' + msg) } catch { /* 没有 logger 就算了 */ }
   }
   const safe = (v) => {
@@ -127,7 +154,7 @@ export function apply(ctx, config) {
   const freshState = () => ({
     day: dayKey(), wakesToday: 0, proactiveToday: 0,
     lastWakeAt: null, lastWakeResult: null, lastProactiveAt: null,
-    stretch: 1, idleStreak: 0, lastFired: {}, lastWhy: null,
+    stretch: 1, idleStreak: 0, lastFired: {}, loopFirstSeen: {}, lastWhy: null,
   })
   const ensureHome = () => {
     try { mkdirSync(logDir, { recursive: true }) } catch { /* 建不出来后面每一步都会自己喊 */ }
@@ -157,7 +184,8 @@ export function apply(ctx, config) {
     st.proactiveToday = Math.max(0, Math.floor(num(st.proactiveToday, 0)))
     st.stretch = Math.max(1, num(st.stretch, 1))
     st.idleStreak = Math.max(0, Math.floor(num(st.idleStreak, 0)))
-    st.lastFired = st.lastFired && typeof st.lastFired === 'object' ? st.lastFired : {}
+    st.lastFired = st.lastFired && typeof st.lastFired === 'object' && !Array.isArray(st.lastFired) ? st.lastFired : {}
+    st.loopFirstSeen = st.loopFirstSeen && typeof st.loopFirstSeen === 'object' && !Array.isArray(st.loopFirstSeen) ? st.loopFirstSeen : {}
     return st
   }
   const writeState = (st) => { try { writeJson(stateFile, st); return true } catch (e) { logLine('写 state.json 失败：' + String(e?.message ?? e)); return false } }
@@ -167,7 +195,7 @@ export function apply(ctx, config) {
     try { appendLine(changeFile, '- ' + localIso() + ' | ' + what + ' | ' + why) } catch (e) { logLine('写 changelog 失败：' + String(e?.message ?? e)) }
   }
   const readLoops = () => { try { return parseLoops(readFileSync(loopsFile, 'utf8')) } catch { return [] } }
-  const writeLoopsLines = (text) => { try { writeFileSync(loopsFile, text, 'utf8'); return true } catch (e) { logLine('写 open_loops.md 失败：' + String(e?.message ?? e)); return false } }
+  const writeLoopsLines = (text) => { try { writeFileAtomic(loopsFile, text); return true } catch (e) { logLine('写 open_loops.md 失败：' + String(e?.message ?? e)); return false } }
   const readClockEntries = () => readClock(clockFile)
   const saveClock = (entries) => writeClock(clockFile, entries)
 
@@ -234,11 +262,11 @@ export function apply(ctx, config) {
       let prev = null
       try { prev = JSON.parse(readFileSync(hostFile, 'utf8')) } catch { prev = null }
       if (prev?.pid === process.pid) return   // 同一个宿主，起时刻不会变，别每分钟写盘
-      writeFileSync(hostFile, JSON.stringify({
+      writeJson(hostFile, {
         pid: process.pid,
         startedAt: nowMs - Math.round(process.uptime() * 1000),
         at: localIso(new Date(nowMs)),
-      }), 'utf8')
+      })
     } catch { /* 落不了盘就只是少一份事实，不影响 tick */ }
   }
   const hostFacts = (nowMs = Date.now()) => {
@@ -250,6 +278,36 @@ export function apply(ctx, config) {
     //   同一个形状（拿错的东西照镜子），所以：子进程只读宿主落的盘，读不到就明说不知道。
     const hostStartedAt = process.env.SHENJING_WAKE_CHILD === '1' ? readHostFact() : mine
     return { hostStartedAt, machineOnSince }
+  }
+
+  let talkCache = { at: 0, lastPromptMs: null }
+  const getLastUserTalkMs = (now = new Date(), { force = false } = {}) => {
+    const nowMs = now.getTime()
+    if (!force && talkCache.at > 0 && (nowMs - talkCache.at) < 5 * 60_000) {
+      return talkCache.lastPromptMs
+    }
+    const lastPromptMs = readLastUserTalkMs(dshHomeDir, {
+      excludeCwds: [stateDir, join(dshHomeDir, 'bili-duty'), join(dshHomeDir, 'voice-call')],
+      nowMs,
+    })
+    talkCache = { at: nowMs, lastPromptMs }
+    return lastPromptMs
+  }
+  const getHoursSinceTalk = (now = new Date(), opts = {}) => {
+    const lastMs = getLastUserTalkMs(now, opts)
+    if (!Number.isFinite(lastMs) || lastMs <= 0) return null
+    return Math.max(0, Number(((now.getTime() - lastMs) / 3600_000).toFixed(2)))
+  }
+  const computeScheduleSignals = (now, st, items, opts = {}) => {
+    const open = openLoops(items)
+    const days = oldestLoopDays(items, mtimeMs(loopsFile), { now, firstSeen: st?.loopFirstSeen })
+    const hoursSinceTalk = getHoursSinceTalk(now, opts)
+    return {
+      openLoopsCount: open.length,
+      oldestLoopDays: days,
+      oldestLoopHours: days === null ? null : Number((days * 24).toFixed(2)),
+      hoursSinceTalk,
+    }
   }
 
   const reportClockAnomalies = (now, st) => {
@@ -282,11 +340,15 @@ export function apply(ctx, config) {
     } catch { /* journal 目录还没有就算了 */ }
     return out
   }
-  const wakePacket = (now = new Date(), trigger = 'manual') => {
+  const wakePacket = (now = new Date(), trigger = 'manual', opts = {}) => {
+    const cfg = getCfg()
     const st = readState(now)
     const items = readLoops()
     const open = openLoops(items)
-    const send = canSendMessage(st, now)
+    const send = canSendMessage(st, now, cfg)
+    const includeDone = opts?.includeDone === true
+    const mapped = items.map((it, i) => ({ index: i, done: it.done, text: it.text }))
+    const packetItems = includeDone ? mapped : mapped.filter((it) => !it.done)
     return {
       at: localIso(now),
       trigger,
@@ -295,14 +357,17 @@ export function apply(ctx, config) {
       mind: readMind(),
       loops: {
         open: open.length,
-        oldestDays: oldestLoopDays(items, mtimeMs(loopsFile)),
-        items: items.map((it, i) => ({ index: i, done: it.done, text: it.text })),
+        done: items.length - open.length,
+        total: items.length,
+        includeDone,
+        oldestDays: oldestLoopDays(items, mtimeMs(loopsFile), { now, firstSeen: st.loopFirstSeen }),
+        items: packetItems,
       },
       journals: journalTail(),
       // 该不该发消息：静默时段 / 今天已发过 / 间隔不够 —— 三条里任何一条成立就是"不发"
       sendAllowed: send.allowed,
       sendBlockedBy: send.allowed ? null : send.why,
-      inSilence: isSilentAt(minutesOfDay(now)),
+      inSilence: isSilentAt(minutesOfDay(now), cfg.silenceStartMin, cfg.silenceEndMin),
       counters: { wakesToday: st.wakesToday, proactiveToday: st.proactiveToday, stretch: st.stretch, idleStreak: st.idleStreak },
       todayLog: readTodayLogs(now),
       threeQuestions: THREE_QUESTIONS,
@@ -315,12 +380,19 @@ export function apply(ctx, config) {
    * 把这件事收成**一个**函数：以前散在 exit 回调里，读/写各来一次，出问题时根本说不清是哪一步。
    * 结果一律回读一遍并写进 plugin.log：读回来跟写进去不一样，就是读/写层的问题，不是算术的问题。
    */
-  const commitWake = ({ trigger, entryId = null, at = new Date(), result = 'idle', note = '', skipped = false }) => {
+  const commitWake = ({ trigger, entryId = null, at = new Date(), startedAt = null, result = 'idle', note = '', skipped = false }) => {
     try {
       const st = readState(at)
       const stretched = applyIdleStretch(st, result)
       const lastFired = { ...st.lastFired }
-      if (entryId) lastFired[entryId] = localIso(at)
+      if (entryId) {
+        // 保留起跑时刻，绝不用退出时刻覆写同一天已经记录的开始时间
+        const fireAt = startedAt instanceof Date ? startedAt : at
+        const prevFired = String(lastFired[entryId] || '')
+        if (!prevFired.startsWith(dayKey(fireAt))) {
+          lastFired[entryId] = localIso(fireAt)
+        }
+      }
       const next = {
         ...st, lastFired,
         lastWakeAt: at.toISOString(),
@@ -403,14 +475,43 @@ export function apply(ctx, config) {
       .split('<能不能发消息>').join(packet.sendAllowed ? '可以（今天还没发过）' : '不可以（' + packet.sendBlockedBy + '）')
   }
 
-  /** 有 activity 吗：这一轮有没有真的动过东西（写 journal / 动 open_loops / 写 mind）。
-   *  ⚠️ 判据是"文件动没动"，不靠模型自己报告 —— 它说"我做了"不算数，文件变了才算。 */
+  /** 有 activity 吗：这一轮有没有真的动过东西（日记 / 发现 / 笔记 / 感悟 / 待办 / 心情 / 唤醒表）。
+   *  ⚠️ 判据是"文件动没动"，不靠模型自己报告 —— 它说"我做了"不算数，文件变了才算。
+   *  ⚠️ 心跳 / state / host / 排障日志故意不列入，避免误把程序自记算成 activity。 */
+  const discoveriesDir = join(archiveDir, 'discoveries')
+  const notesDir = join(archiveDir, 'notes')
+  const feelingsFile = join(archiveDir, 'feelings.md')
+  const worldviewFile = join(archiveDir, 'worldview.md')
+  const selfFile = join(archiveDir, 'self.md')
+  const statMark = (file) => {
+    try { const s = statSync(file); return s.mtimeMs + ':' + s.size } catch { return '0' }
+  }
+  const scanDirMarks = (dir, prefix, marks, depth = 0, maxDepth = 2) => {
+    let names
+    try { names = readdirSync(dir) } catch { return }
+    for (const name of names) {
+      if (!name || name.startsWith('.')) continue
+      const full = join(dir, name)
+      let st
+      try { st = statSync(full) } catch { continue }
+      if (st.isFile()) {
+        marks[prefix + name] = st.mtimeMs + ':' + st.size
+      } else if (st.isDirectory() && depth < maxDepth) {
+        scanDirMarks(full, prefix + name + '/', marks, depth + 1, maxDepth)
+      }
+    }
+  }
   const activityMark = () => {
     const marks = {}
-    try { for (const f of readdirSync(journalDir)) marks['j:' + f] = mtimeMs(join(journalDir, f)) } catch { /* 没有 journal 就只比下面几个 */ }
-    marks.loops = mtimeMs(loopsFile)
-    marks.mind = mtimeMs(mindFile)
-    marks.clock = mtimeMs(clockFile)
+    scanDirMarks(journalDir, 'j:', marks)
+    scanDirMarks(discoveriesDir, 'd:', marks)
+    scanDirMarks(notesDir, 'n:', marks)
+    marks.feelings = statMark(feelingsFile)
+    marks.worldview = statMark(worldviewFile)
+    marks.self = statMark(selfFile)
+    marks.loops = statMark(loopsFile)
+    marks.mind = statMark(mindFile)
+    marks.clock = statMark(clockFile)
     return marks
   }
   const changedSince = (before) => {
@@ -418,6 +519,25 @@ export function apply(ctx, config) {
     for (const k of Object.keys(after)) if (String(before[k]) !== String(after[k])) return true
     for (const k of Object.keys(before)) if (!(k in after)) return true
     return false
+  }
+
+  let lastSessionPruneAt = 0
+  const maybePruneWakeSessions = (now = new Date(), { force = false } = {}) => {
+    const cfg = getCfg()
+    if (cfg.retainWakeSessions <= 0) return { pruned: 0, kept: 0, total: 0, prunedIds: [] }
+    const nowMs = now instanceof Date ? now.getTime() : Date.now()
+    if (!force && lastSessionPruneAt > 0 && (nowMs - lastSessionPruneAt) < 3600_000) return null
+    lastSessionPruneAt = nowMs
+    const res = pruneWakeSessions({
+      dshHome: dshHomeDir,
+      wakeCwd: stateDir,
+      retain: cfg.retainWakeSessions,
+      nowMs,
+    })
+    if (res.pruned > 0) {
+      logLine('清理历史唤醒会话 ' + res.pruned + ' 个（保留最近 ' + cfg.retainWakeSessions + ' 个，原共 ' + res.total + ' 个）')
+    }
+    return res
   }
 
   let roundStarting = false
@@ -433,16 +553,21 @@ export function apply(ctx, config) {
       writeState({ ...st, lastFired: { ...st.lastFired, [entryId]: localIso(now) } })
     } catch (e) { logLine('记 lastFired 失败（下一跳可能重复叫醒）：' + String(e?.message ?? e)) }
   }
-  const runRound = (trigger = 'timer', entryId = null) => {
+  const runRound = (trigger = 'timer', entryId = null, opts = {}) => {
     let started = false
+    let wd = null
+    const clearWatchdog = () => { if (wd) { try { clearTimeout(wd) } catch { /* 已清 */ } wd = null } }
     try {
       const now = new Date()
-      const dsh = resolveDsh()
+      const cfg = getCfg()
+      const dsh = typeof opts?.command === 'string' && opts.command
+        ? { command: opts.command, args: Array.isArray(opts.args) ? opts.args : [], shell: false }
+        : resolveDsh()
       if (dsh.missing) {
         // 探测不到就跳过 + 记日志：不然"为什么今天一次都没醒"会变成一桩无头案
         logLine('这一轮没跑：' + dsh.hint)
         appendWakeLog({ trigger, result: 'idle', note: 'skipped: dsh not found' }, now)
-        commitWake({ trigger, entryId, at: now, result: 'idle', skipped: true })
+        commitWake({ trigger, entryId, at: now, startedAt: now, result: 'idle', skipped: true })
         return { started: false, why: trigger, error: dsh.hint }
       }
       // ⚠️ 这个锁**只挡"同一个 tick 窗口里的重入"**：
@@ -453,7 +578,7 @@ export function apply(ctx, config) {
       try {
         const packet = wakePacket(now, trigger)
         const prompt = wakePromptFor(trigger, packet)
-        const profile = headlessProfileName()
+        const profile = cfg.headlessProfile
         const modelSel = resolveWakeModel()
         const adapterCheck = modelSel ? checkHeadlessProvider(modelSel.provider, { dshHome: dshHomeDir, profile }) : null
         if (adapterCheck?.status === 'likely-missing') {
@@ -467,15 +592,25 @@ export function apply(ctx, config) {
         // （见 /root/.dsh/profiles/headless/cordis.patch.yml）——子进程只在这个变量存在时才装。
         const args = [
           ...dsh.args,
-          '--profile', profile,
-          ...(ov.ok ? ['--patch', overlayFile] : []),
-          prompt,
+          ...(typeof opts?.command === 'string' && opts.command ? [] : [
+            '--profile', profile,
+            ...(ov.ok ? ['--patch', overlayFile] : []),
+            prompt,
+          ]),
         ]
         const cwd = stateDir
         const modelTag = formatModelTag(modelSel)
+        const timeoutMs = (Number.isFinite(Number(opts?.timeoutMs)) && Number(opts.timeoutMs) > 0)
+          ? Number(opts.timeoutMs)
+          : cfg.wakeTimeoutMs
         logLine('唤醒开跑（' + trigger + '，model=' + modelTag + '，mode=' + (modelSel?.mode || 'profile-default') + '）：' + dsh.command + ' ' + dsh.args.join(' ') + ' … cwd=' + cwd)
         const before = activityMark()
+        rotateDiagFile(wakeLogFile, cfg.diagMaxBytes)
         const wakeLogOffset = (() => { try { return statSync(wakeLogFile).size } catch { return 0 } })()
+        try {
+          appendFileSync(wakeLogFile, '\n===== WAKE START ' + localIso(now) + ' | trigger=' + trigger + ' | profile=' + profile + ' | model=' + modelTag + ' =====\n', 'utf8')
+        } catch { /* 丢日志也不能抛 */ }
+
         const child = spawn(dsh.command, args, {
           cwd,
           shell: dsh.shell === true,
@@ -485,22 +620,44 @@ export function apply(ctx, config) {
           // 否则它当成"再开一个 Electron 应用"、什么都不干就以 0 退出（bili-scroll issue #5 那次）
           env: { ...process.env, SHENJING_LIFE_HOME: stateDir, SHENJING_ARCHIVE: archiveDir, SHENJING_WAKE_CHILD: '1', ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) },
         })
+        let settled = false
         // ⚠️ 这两个回调里**绝不能抛**：它们是 stream 的 data 回调，没人接 ⇒ 未捕获异常 ⇒ 整个宿主被杀
         const pick = (buf) => { try { appendFileSync(wakeLogFile, String(buf), 'utf8') } catch { /* 丢日志也不能抛 */ } }
         child.stdout?.on('data', pick)
         child.stderr?.on('data', pick)
-        child.on('error', (e) => { try { logLine('唤醒那一轮起不来：' + String(e?.message ?? e)) } catch { /* 同上 */ } })
-        child.on('exit', (code) => {
-          // ⚠️ 这一整块也必须自己兜住：它在事件回调里，抛出去就是杀宿主
+        child.on('error', (e) => {
+          clearWatchdog()
+          if (settled) return
+          settled = true
+          roundInFlight = false
           try {
-            roundInFlight = false
+            const at = new Date()
+            const errMsg = String(e?.message ?? e)
+            logLine('唤醒那一轮起不来：' + errMsg)
+            try {
+              appendFileSync(wakeLogFile, '\n===== WAKE END ' + localIso(at) + ' | trigger=' + trigger + ' | error=' + errMsg + ' | result=failed =====\n', 'utf8')
+            } catch { /* 忽略 */ }
+            const note = 'error=' + errMsg.slice(0, 120) + (modelSel ? ' model=' + modelTag : '')
+            appendWakeLog({ trigger, result: 'failed', note }, at)
+            commitWake({ trigger, entryId, at, startedAt: now, result: 'failed' })
+            noteWakeFailure(at, trigger, 'error')
+          } catch { /* 同上 */ }
+        })
+        child.on('exit', (code, signal) => {
+          // ⚠️ 这一整块也必须自己兜住：它在事件回调里，抛出去就是杀宿主
+          clearWatchdog()
+          if (settled) return
+          settled = true
+          roundInFlight = false
+          try {
             const at = new Date()
             // ⭐ exit≠0 又什么都没动 ⇒ 这一轮根本没跑起来，不许记成 "idle"。
             // 2026-11-04：三班唤醒全死在插件 import 失败上，账本三行写着 result:"idle"，
             // 一天一夜之后读起来像"我选择了什么都不做"。空转是选择，崩溃不是。
             const changed = changedSince(before)
             const result = changed ? 'activity' : (code === 0 ? 'idle' : 'failed')
-            let note = 'exit=' + code + (modelSel ? ' model=' + modelTag : '')
+            const codeLabel = code === null && signal ? 'null(' + signal + ')' : String(code)
+            let note = 'exit=' + codeLabel + (modelSel ? ' model=' + modelTag : '')
             if (code !== 0) {
               const diag = diagnoseWakeFailure(readNewLogTail(wakeLogFile, wakeLogOffset))
               if (diag) {
@@ -508,24 +665,36 @@ export function apply(ctx, config) {
                 logLine('唤醒异常诊断（' + trigger + '）：' + diag)
               }
             }
+            try {
+              appendFileSync(wakeLogFile, '\n===== WAKE END ' + localIso(at) + ' | trigger=' + trigger + ' | code=' + codeLabel + ' | result=' + result + ' =====\n', 'utf8')
+            } catch { /* 忽略 */ }
             appendWakeLog({ trigger, result, note }, at)
-            commitWake({ trigger, entryId, at, result })
-            if (result === 'failed') noteWakeFailure(at, trigger, code)
-            logLine('唤醒结束（' + trigger + '，code=' + code + '，' + result + '，model=' + modelTag + '）')
+            commitWake({ trigger, entryId, at, startedAt: now, result })
+            if (result === 'failed') noteWakeFailure(at, trigger, codeLabel)
+            logLine('唤醒结束（' + trigger + '，code=' + codeLabel + '，' + result + '，model=' + modelTag + '）')
+            try { maybePruneWakeSessions(at, { force: true }) } catch { /* 清理失败不影响结算 */ }
           } catch (e) { try { logLine('收尾出错（已兜住）：' + String(e?.stack ?? e)) } catch { /* 真的不能再抛了 */ } }
         })
         started = true
         roundInFlight = true
         markFired(entryId, now)      // 先记"叫过了"，再等它跑完 —— 顺序反了就是上面那个每分钟一次的坑
-        // 看门狗：一轮跑太久（20 分钟）就掐掉，否则 in-flight 会把今天剩下的唤醒全锁死
+        // 看门狗：一轮跑太久就掐掉，否则 in-flight 会把今天剩下的唤醒全锁死；正常退出时立即 clearTimeout
         try {
-          const wd = setTimeout(() => { try { logLine('唤醒超 20 分钟，掐掉'); child.kill('SIGKILL') } catch { /* 已经退了 */ } }, 20 * 60 * 1000)
+          wd = setTimeout(() => {
+            if (settled) return
+            try {
+              const label = timeoutMs >= 60_000 ? Math.round(timeoutMs / 60_000) + ' 分钟' : timeoutMs + 'ms'
+              logLine('唤醒超 ' + label + '，掐掉')
+              child.kill('SIGKILL')
+            } catch { /* 已经退了 */ }
+          }, timeoutMs)
           wd.unref?.()
         } catch { /* 没有 setTimeout 也照跑 */ }
         return { started: true, trigger, profile, cwd, model: modelSel, overlay: ov.ok ? overlayFile : null, adapterCheck }
       } finally { roundStarting = false }   // 起完就放开（锁的范围只到"spawn 完 + 挂好回调"）
     } catch (e) {
       // 起不来也只是"这一轮没跑成"，绝不该把宿主带下去
+      clearWatchdog()
       roundInFlight = false
       logLine('唤醒开跑失败（' + trigger + '）：' + String(e?.stack ?? e))
       return { started, trigger, error: String(e?.message ?? e) }
@@ -553,21 +722,70 @@ export function apply(ctx, config) {
   const LIFE_SYNC_RUN = join(syncHome, 'run.sh')
   const LIFE_SYNC_LAST = join(syncHome, 'last-run.json')
   let backupInFlight = false
-  const maybeDailyBackup = (now) => {
+  const maybeDailyBackup = (now, opts = {}) => {
+    let wd = null
+    const clearBackupTimer = () => { if (wd) { try { clearTimeout(wd) } catch { /* 已清 */ } wd = null } }
     try {
-      if (backupInFlight) return
+      if (backupInFlight) return { started: false, why: 'in-flight' }
+      const cfg = getCfg()
+      const runScript = String(opts?.script || LIFE_SYNC_RUN)
+      const lastFile = String(opts?.lastFile || LIFE_SYNC_LAST)
+      const intervalMs = (Number.isFinite(Number(opts?.intervalMs)) && Number(opts.intervalMs) >= 0)
+        ? Number(opts.intervalMs)
+        : cfg.backupIntervalMs
+      const timeoutMs = (Number.isFinite(Number(opts?.timeoutMs)) && Number(opts.timeoutMs) > 0)
+        ? Number(opts.timeoutMs)
+        : cfg.backupTimeoutMs
       let lastAt = 0
-      try { lastAt = Date.parse(JSON.parse(readFileSync(LIFE_SYNC_LAST, 'utf8'))?.at || '') || 0 } catch { lastAt = 0 }
-      if (lastAt && now.getTime() - lastAt < 20 * 3600_000) return
-      if (!existsSync(LIFE_SYNC_RUN)) return
+      try { lastAt = Date.parse(JSON.parse(readFileSync(lastFile, 'utf8'))?.at || '') || 0 } catch { lastAt = 0 }
+      if (lastAt && intervalMs > 0 && now.getTime() - lastAt < intervalMs) return { started: false, why: 'cooldown' }
+      if (!existsSync(runScript)) return { started: false, why: 'missing-script' }
       backupInFlight = true
-      const child = spawn(bashBin, [LIFE_SYNC_RUN], { stdio: 'ignore', detached: true })
-      child.on('exit', () => { backupInFlight = false })
-      child.on('error', (e) => { backupInFlight = false; try { logLine('档案备份起不来：' + String(e?.message ?? e)) } catch { /* 兜住 */ } })
+      let done = false
+      const child = spawn(bashBin, [runScript], { stdio: 'ignore', detached: process.platform !== 'win32', windowsHide: true })
+      child.on('exit', (code, signal) => {
+        clearBackupTimer()
+        if (done) return
+        done = true
+        backupInFlight = false
+        try {
+          if (code === 0) logLine('档案备份完成（life-sync，exit=0）')
+          else logLine('⚠️ 档案备份异常结束（life-sync，exit=' + code + (signal ? ', signal=' + signal : '') + '）')
+        } catch { /* 兜住 */ }
+      })
+      child.on('error', (e) => {
+        clearBackupTimer()
+        if (done) return
+        done = true
+        backupInFlight = false
+        try { logLine('档案备份起不来：' + String(e?.message ?? e)) } catch { /* 兜住 */ }
+      })
+      try {
+        wd = setTimeout(() => {
+          if (done) return
+          done = true
+          backupInFlight = false
+          try {
+            if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL')
+            else child.kill('SIGKILL')
+          } catch {
+            try { child.kill('SIGKILL') } catch { /* 已经没了 */ }
+          }
+          try {
+            const label = timeoutMs >= 60_000 ? Math.round(timeoutMs / 60_000) + ' 分钟' : timeoutMs + 'ms'
+            logLine('⚠️ 档案备份超时（>' + label + '），已中止')
+          } catch { /* 兜住 */ }
+        }, timeoutMs)
+        wd.unref?.()
+      } catch { /* 兜住 */ }
       try { child.unref() } catch { /* 无所谓 */ }
       logLine('档案备份开跑（life-sync）')
+      return { started: true }
     } catch (e) {
+      clearBackupTimer()
+      backupInFlight = false
       try { logLine('档案备份这一跳出错：' + String(e?.message ?? e)) } catch { /* 兜住 */ }
+      return { started: false, error: String(e?.message ?? e) }
     }
   }
 
@@ -600,9 +818,9 @@ export function apply(ctx, config) {
           appendFileSync(beatGaps, prev.at + ' 停  →  ' + localIso(now) + ' 续（断了 ' + mins + ' 分钟）\n', 'utf8')
         } catch { /* 记不下也不致命 */ }
       }
-      writeFileSync(beatFile, JSON.stringify({
+      writeJson(beatFile, {
         at: localIso(now), pid: process.pid, mode: timerState.mode || '', by: 'plugin-tick',
-      }), 'utf8')
+      })
     } catch { /* 心跳写不进去也绝不能让 tick 倒下 */ }
   }
 
@@ -615,14 +833,23 @@ export function apply(ctx, config) {
       maybeDailyBackup(now)   // 每天一次把档案推到仓库；不管有没有闹钟到点都要跑
       // 到点没醒 / 醒晚了要自己喊。放在 in-flight 判断**前面**：
       // 上一轮还在跑不代表这一跳不用查闹钟（in-flight 只是说别叠着起新的一轮）。
-      const st = readState(now)
+      const st0 = readState(now)
+      const items = readLoops()
+      const seenSync = syncLoopFirstSeen(st0.loopFirstSeen, items, now, mtimeMs(loopsFile))
+      const st = seenSync.changed
+        ? (writeState({ ...st0, loopFirstSeen: seenSync.map }) ? { ...st0, loopFirstSeen: seenSync.map } : st0)
+        : st0
       reportClockAnomalies(now, st)
+      if (!roundInFlight) {
+        try { maybePruneWakeSessions(now) } catch { /* 清理失败不影响 tick */ }
+      }
       if (roundInFlight) return { ran: false, why: 'in-flight' }   // 上一轮还没跑完，别叠
-      const due = dueClockEntry(readClockEntries(), now, st.lastFired)
+      const signals = computeScheduleSignals(now, st, items)
+      const due = dueClockEntry(readClockEntries(), now, st.lastFired, signals)
       if (!due.due) return { ran: false, why: 'no-entry-due' }
-      const gate = throttleCheck(st, now)
+      const gate = throttleCheck(st, now, getCfg())
       if (!gate.ok) return { ran: false, why: gate.why }
-      // ⚠️ 静默时段**照样醒**（00:00–07:30 只是不许发消息，设计 v2 §9.3）——
+      // ⚠️ 静默时段**照样醒**（默认 00:00–07:30 只是不许发消息，设计 v2 §9.3）——
       //    所以这里没有 "if (inSilence) return"，别手欠加回去。
       const r = runRound(due.why, due.entry?.id || null)
       return { ran: Boolean(r?.started), why: due.why }
@@ -685,6 +912,13 @@ export function apply(ctx, config) {
   }
 
   const timerState = { timer: null, mode: '' }
+  const stopTimerHandle = (t) => {
+    if (!t) return
+    try {
+      if (typeof t === 'function') t()
+      else clearInterval(t)
+    } catch { /* 已经停了 */ }
+  }
   const startTimer = () => {
     // ⭐ 唤醒子进程（spawn 时带 SHENJING_WAKE_CHILD=1）只注册工具，绝不再起一块表：
     //    否则每个 headless 唤醒都会自己再长出一颗心脏，60 秒一轮，套娃。
@@ -695,20 +929,24 @@ export function apply(ctx, config) {
     }
     try {
       const runner = () => { try { tick() } catch { /* tick 自己已兜住，这里是最后一道 */ } }
-      // ⚠️ 探 ctx.setInterval 必须自己包 try：没 inject 'timer' 时它**抛错**而不是返回 undefined，
+      // ⚠️ 探 ctx.interval / ctx.setInterval 必须自己包 try：没 inject 'timer' 时它**抛错**而不是返回 undefined，
       //    外层那个 catch 会把整段吞成"定时器没起来"（看不到根因）。
       let hostTimer = null
-      try { if (typeof ctx?.setInterval === 'function') hostTimer = ctx.setInterval(runner, 60_000) } catch (e) {
+      try {
+        if (typeof ctx?.interval === 'function') hostTimer = ctx.interval(runner, 60_000)
+        else if (typeof ctx?.setInterval === 'function') hostTimer = ctx.setInterval(runner, 60_000)
+      } catch (e) {
         logLine('取 ctx.setInterval 失败（inject 里没 timer？），退回全局定时器：' + String(e?.message ?? e))
       }
       if (hostTimer) {
         const t = hostTimer
         timerState.timer = t; timerState.mode = 'ctx'
-        try { ctx.effect?.(() => () => { try { clearInterval(t) } catch { /* 已经停了 */ } }, 'shenjing-life: tick') } catch { /* 没 effect 就算了 */ }
+        try { ctx.effect?.(() => () => stopTimerHandle(t), 'shenjing-life: tick') } catch { /* 没 effect 就算了 */ }
       } else {
         const t = setInterval(runner, 60_000)
         try { t.unref?.() } catch { /* unref 不了也没事 */ }
         timerState.timer = t; timerState.mode = 'global'
+        try { ctx.effect?.(() => () => stopTimerHandle(t), 'shenjing-life: tick-global') } catch { /* 没 effect 就算了 */ }
         logLine('宿主没给 ctx.setInterval ⇒ 用全局 setInterval 顶上（能跑，但生命周期由进程管）')
       }
       logLine('tick 定时器起来了（60 秒一跳，模式 ' + timerState.mode + '）')
@@ -752,20 +990,37 @@ export function apply(ctx, config) {
   tool({
     name: 'life_status',
     description: '看"生理系统"现在的样子：唤醒表全部条目、mind.json、今天醒了几次/主动发了几条、'
-      + '是不是在静默时段（00:00–07:30）、open_loops 有几条没做完、最旧那条几天了、日志在哪。',
+      + '是不是在静默时段（默认 00:00–07:30）、open_loops 有几条没做完、最旧那条几天了、日志在哪。',
     parameters: {},
     async execute() {
       const now = new Date()
+      const cfg = getCfg()
       const st = readState(now)
       const items = readLoops()
       const open = openLoops(items)
       const logs = readTodayLogs(now)
-      const due = dueClockEntry(readClockEntries(), now, st.lastFired)
-      const profile = headlessProfileName()
+      const entries = readClockEntries()
+      const signals = computeScheduleSignals(now, st, items)
+      const due = dueClockEntry(entries, now, st.lastFired, signals)
+      const profile = cfg.headlessProfile
       const modelSel = resolveWakeModel()
       const adapterCheck = modelSel ? checkHeadlessProvider(modelSel.provider, { dshHome: dshHomeDir, profile }) : null
       return {
         ok: true, at: localIso(now), home: stateDir, archive: archiveDir,
+        config: {
+          headlessProfile: cfg.headlessProfile,
+          hostProfile: cfg.hostProfile,
+          wakeTimeoutMinutes: cfg.wakeTimeoutMinutes,
+          silenceStart: cfg.silenceStart,
+          silenceEnd: cfg.silenceEnd,
+          maxWakesPerDay: cfg.maxWakesPerDay,
+          baseGapMinutes: cfg.baseGapMinutes,
+          diagLogMaxMB: cfg.diagLogMaxMB,
+          retainWakeSessions: cfg.retainWakeSessions,
+          backupIntervalHours: cfg.backupIntervalHours,
+          backupTimeoutMinutes: cfg.backupTimeoutMinutes,
+          phoneNotifyTimeoutMs: cfg.phoneNotifyTimeoutMs,
+        },
         model: {
           followClientDefault: true,
           current: modelSel ? {
@@ -779,14 +1034,19 @@ export function apply(ctx, config) {
           overlay: overlayFile,
           adapterCheck,
         },
-        clock: readClockEntries().map((e) => ({
+        clock: entries.map((e) => ({
           ...e,
           firedToday: String(st.lastFired?.[e.id] || '').startsWith(dayKey(now)),
           lastFired: st.lastFired?.[e.id] || null,
         })),
+        signals: {
+          hoursSinceTalk: signals.hoursSinceTalk,
+          oldestLoopHours: signals.oldestLoopHours,
+          openLoops: signals.openLoopsCount,
+        },
         dueNow: due.due ? due.why : null,
         // 到点没醒 / 醒晚了：空数组 = 今天都按时（2026-10-27 接上的，之前这个字段根本不存在）
-        anomalies: clockAnomalies(readClockEntries(), now, logs, { lastFired: st.lastFired, ...hostFacts(now.getTime()) }),
+        anomalies: clockAnomalies(entries, now, logs, { lastFired: st.lastFired, ...hostFacts(now.getTime()) }),
         host: (() => {
           const f = hostFacts(now.getTime())
           return {
@@ -805,10 +1065,16 @@ export function apply(ctx, config) {
           idle: logs.filter((l) => l.result === 'idle').length,
           failed: logs.filter((l) => l.result === 'failed').length,
         },
-        inSilence: isSilentAt(minutesOfDay(now)),
-        silenceWindow: '00:00–07:30（只禁发消息，不禁醒来）',
-        throttle: { maxWakesPerDay: MAX_WAKES_PER_DAY, baseGapMinutes: gapMinutes(1), stretch: st.stretch, gapNow: gapMinutes(st.stretch), idleStreak: st.idleStreak },
-        loops: { file: loopsFile, open: open.length, done: items.length - open.length, oldestDays: oldestLoopDays(items, mtimeMs(loopsFile)) },
+        inSilence: isSilentAt(minutesOfDay(now), cfg.silenceStartMin, cfg.silenceEndMin),
+        silenceWindow: cfg.silenceStart + '–' + cfg.silenceEnd + '（只禁发消息，不禁醒来）',
+        throttle: {
+          maxWakesPerDay: cfg.maxWakesPerDay,
+          baseGapMinutes: gapMinutes(1, cfg.baseGapMinutes),
+          stretch: st.stretch,
+          gapNow: gapMinutes(st.stretch, cfg.baseGapMinutes),
+          idleStreak: st.idleStreak,
+        },
+        loops: { file: loopsFile, open: open.length, done: items.length - open.length, oldestDays: signals.oldestLoopDays },
         log: logPath(now), logDir,
         dshCli: dshCli() || '(没找到)',
         timer: timerState.mode || '(没起来)',
@@ -819,15 +1085,16 @@ export function apply(ctx, config) {
   // ② life_wake —— 只做"读取部分"，返回 wake packet。**它自己不调模型**
   tool({
     name: 'life_wake',
-    description: '执行一次唤醒循环的"读取部分"：返回 wake packet（mind + 没做完的 loops + 最近三天 journal 末尾各 800 字 + '
+    description: '执行一次唤醒循环的"读取部分"：返回 wake packet（mind + 默认只含未完成的 loops + 最近三天 journal 末尾各 800 字 + '
       + '该不该发消息 + 三问模板）。⚠️ 它**不自己调模型**、也不发消息 —— 真正的唤醒由定时器起的 headless 会话干。',
     parameters: {
       reason: { type: 'string', description: '这次为什么醒（写进 packet，方便事后看那一轮是干嘛的）' },
+      includeDone: { type: 'boolean', description: 'true 时连已完成 [x] 条目一并返回；默认 false（仅未完成项，仍保留原始 index）' },
     },
     async execute(args) {
       const now = new Date()
       const trigger = String(args?.reason ?? '').trim() || 'manual'
-      return { ok: true, ...wakePacket(now, trigger) }
+      return { ok: true, ...wakePacket(now, trigger, { includeDone: args?.includeDone === true }) }
     },
   })
 
@@ -868,17 +1135,25 @@ export function apply(ctx, config) {
   tool({
     name: 'life_loops',
     description: '读写 open_loops.md（没做完的事）。只认 - [ ] / - [x] 行，别的行一个字都不动。\n'
-      + 'action=list 看全部 / add 加一条（text 必填）/ done 标完成（index）/ remove 删掉（index）。index 就是 list 里的序号。',
+      + 'action=list 看全部（可传 onlyOpen=true 只看未完成）/ add 加一条（text 必填）/ done 标完成（index）/ remove 删掉（index）。index 就是 list 里的序号。',
     parameters: {
       action: { type: 'string', required: true, enum: ['list', 'add', 'done', 'remove'], description: 'list / add / done / remove' },
       text: { type: 'string', description: 'add 用：这条待办写什么' },
       index: { type: 'number', description: 'done / remove 用：哪一条（list 里的序号）' },
+      onlyOpen: { type: 'boolean', description: 'list 用：true 时只返回未完成项（仍保留原始 index）' },
     },
     async execute(args) {
       const action = String(args?.action ?? 'list')
       if (action === 'list') {
         const items0 = readLoops()
-        return { ok: true, file: loopsFile, items: items0.map((it, i) => ({ index: i, done: it.done, text: it.text })), open: openLoops(items0).length }
+        const mapped = items0.map((it, i) => ({ index: i, done: it.done, text: it.text }))
+        const onlyOpen = args?.onlyOpen === true
+        return {
+          ok: true, file: loopsFile,
+          items: onlyOpen ? mapped.filter((it) => !it.done) : mapped,
+          open: openLoops(items0).length,
+          total: items0.length,
+        }
       }
       let text = ''
       try { text = readFileSync(loopsFile, 'utf8') } catch { text = '# 没做完的事\n\n' }
@@ -929,17 +1204,22 @@ export function apply(ctx, config) {
       id: { type: 'string', description: '条目 id（add / remove / enable / disable 用）' },
       when: { type: 'string', description: 'add 用："HH:MM"，比如 "07:40"' },
       kind: { type: 'string', enum: ['clock', 'loop', 'silence'], description: 'add 用：clock（默认）/ loop / silence' },
+      minAgeHours: { type: 'number', description: 'add(kind=loop) 用：待办最旧超过多少小时触发' },
+      afterHours: { type: 'number', description: 'add(kind=silence) 用：距上次对话超过多少小时触发' },
+      cooldownHours: { type: 'number', description: 'add(kind=loop/silence) 用：冷却小时数' },
       note: { type: 'string', description: '备注（add 时可填）' },
     },
     async execute(args) {
       const now = new Date()
+      const cfg = getCfg()
       const action = String(args?.action ?? 'list')
       let entries = readClockEntries()
       if (action === 'list') {
-        const gate = throttleCheck(readState(now), now)
+        const st = readState(now)
+        const gate = throttleCheck(st, now, cfg)
         return {
           ok: true, file: clockFile, entries,
-          throttle: { ...gate, maxWakesPerDay: MAX_WAKES_PER_DAY, stretch: readState(now).stretch },
+          throttle: { ...gate, maxWakesPerDay: cfg.maxWakesPerDay, stretch: st.stretch },
         }
       }
       const id = String(args?.id ?? '').trim()
@@ -948,9 +1228,13 @@ export function apply(ctx, config) {
         if (entries.some((e) => e.id === id)) return { ok: false, error: '已经有一条叫 ' + id + ' 了' }
         const kind = ['clock', 'loop', 'silence'].includes(String(args?.kind)) ? String(args.kind) : 'clock'
         if (kind === 'clock' && parseHhmm(args?.when) === null) return { ok: false, error: 'add 需要 when，格式 "HH:MM"' }
+        const extra = {}
+        for (const k of ['minAgeHours', 'afterHours', 'cooldownHours']) {
+          if (args?.[k] !== undefined && Number.isFinite(Number(args[k]))) extra[k] = Number(args[k])
+        }
         const entry = normalizeEntry({
           id, kind, enabled: true, note: String(args?.note ?? ''),
-          ...(kind === 'clock' ? { when: args.when } : {}),
+          ...(kind === 'clock' ? { when: args.when } : extra),
           touched: dayKey(now),
         })
         entries = [...entries, entry]
@@ -1018,7 +1302,7 @@ export function apply(ctx, config) {
     // ⚠️ 中文不能走命令行参数（Windows 是 936/GBK，spawn 会吃掉字），写 UTF-8 文件递进去
     const payload = join(stateDir, '.toast-payload.json')
     try {
-      writeFileSync(payload, JSON.stringify({ title, text }), 'utf8')
+      writeFileAtomic(payload, JSON.stringify({ title, text }))
       const out = await new Promise((resolveOut) => {
         let buf = ''
         const child = spawn('powershell.exe', [
@@ -1055,23 +1339,34 @@ export function apply(ctx, config) {
     for (const f of candidates) {
       try {
         const cfg = JSON.parse(readFileSync(f, 'utf8'))
-        if (cfg && (cfg.abstract || (Number.isInteger(cfg.tcpPort) && cfg.tcpPort > 0))) return cfg
+        if (cfg && (cfg.abstract || cfg.socketPath || (Number.isInteger(cfg.tcpPort) && cfg.tcpPort > 0))) return cfg
       } catch { /* 下一份 */ }
     }
     return null
   }
 
-  const notifyPhoneMcp = async (title, text) => {
+  const notifyPhoneMcp = async (title, text, opts = {}) => {
     const cfg = phoneBridgeConfig()
-    if (!cfg || !cfg.abstract) return { ok: false, error: '没有 abstract 桥（bridge.json 里也没有）' }
+    if (!cfg || (!cfg.abstract && !cfg.socketPath)) return { ok: false, error: '没有 abstract/socket 桥（bridge.json 里也没有）' }
+    const timeoutMs = (Number.isFinite(Number(opts?.timeoutMs)) && Number(opts.timeoutMs) > 0)
+      ? Number(opts.timeoutMs)
+      : getCfg().phoneNotifyTimeoutMs
     const net = await import('node:net')
     return await new Promise((resolveOut) => {
-      const sock = net.connect({ path: '\0' + String(cfg.abstract) })
+      const sockPath = cfg.abstract ? ('\0' + String(cfg.abstract)) : String(cfg.socketPath)
+      const sock = net.connect({ path: sockPath })
       let buf = ''
       let done = false
-      const finish = (r) => { if (done) return; done = true; try { sock.destroy() } catch { /* 已断 */ } ; resolveOut(r) }
+      let timer = null
+      const finish = (r) => {
+        if (done) return
+        done = true
+        if (timer) { try { clearTimeout(timer) } catch { /* 已清 */ } timer = null }
+        try { sock.destroy() } catch { /* 已断 */ }
+        resolveOut(r)
+      }
       const send = (o) => { try { sock.write(JSON.stringify(o) + '\n') } catch { /* 断了 */ } }
-      const timer = setTimeout(() => finish({ ok: false, error: 'MCP notify 超时 8 秒' }), 8000)
+      timer = setTimeout(() => finish({ ok: false, error: 'MCP notify 超时 ' + Math.round(timeoutMs / 1000) + ' 秒' }), timeoutMs)
       sock.setNoDelay?.(true)
       sock.once('connect', () => {
         send({ dshPhone: 1, token: String(cfg.token || '') })
@@ -1088,25 +1383,27 @@ export function apply(ctx, config) {
             send({ jsonrpc: '2.0', method: 'notifications/initialized' })
             send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'notify', arguments: { title, text } } })
           } else if (m.id === 2) {
-            clearTimeout(timer)
             const err = m.error ? String(m.error.message || m.error) : (m.result?.isError ? '桥那边说这条没弹出来' : '')
             finish(err ? { ok: false, error: 'MCP notify：' + err.slice(0, 160) } : { ok: true, via: 'phone-mcp' })
           }
         }
       })
-      sock.on('error', (e) => { clearTimeout(timer); finish({ ok: false, error: 'MCP 桥：' + String(e?.code ?? e?.message ?? e) }) })
+      sock.once('end', () => finish({ ok: false, error: 'MCP 桥提前断开（end）' }))
+      sock.once('close', (hadErr) => finish({ ok: false, error: hadErr ? 'MCP 桥异常关闭（close）' : 'MCP 桥提前关闭（未返回结果）' }))
+      sock.on('error', (e) => finish({ ok: false, error: 'MCP 桥：' + String(e?.code ?? e?.message ?? e) }))
     })
   }
 
   const notifyPhone = async (title, text) => {
     const phones = []
+    const timeoutMs = getCfg().phoneNotifyTimeoutMs
     // 先走新桥（MCP over abstract socket）：这台机器上它才是活的
-    const mcp = await notifyPhoneMcp(title, text)
+    const mcp = await notifyPhoneMcp(title, text, { timeoutMs })
     if (mcp.ok) return { ok: true, via: mcp.via, phoneError: phones.join(' / ').slice(0, 200) || undefined }
     phones.push(mcp.error || 'MCP 桥不可用')
     try {
       const url = bridgeBase() + '/app/notify?title=' + encodeURIComponent(title) + '&text=' + encodeURIComponent(text)
-      const res = await fetch(url, { headers: bridgeHeaders(), signal: AbortSignal.timeout(8000) })
+      const res = await fetch(url, { headers: bridgeHeaders(), signal: AbortSignal.timeout(timeoutMs) })
       const body = await res.text()
       if (res.ok) return { ok: true, via: 'phone-bridge', body: body.slice(0, 200) }
       phones.push('HTTP ' + res.status + ' ' + body.slice(0, 120))
@@ -1119,7 +1416,7 @@ export function apply(ctx, config) {
   tool({
     name: 'life_tell',
     description: '给周宇发一条手机通知 —— 这是"主动找他"的那只手。闸门写死在代码里：'
-      + '静默时段（00:00–07:30）不发、一天最多一条、离上次太近不发；被挡会返回 blockedBy，'
+      + '静默时段（默认 00:00–07:30）不发、一天最多一条、离上次太近不发；被挡会返回 blockedBy，'
       + '**被挡就别发，也别换别的工具绕过**。发出去之前先想清楚：这条值不值得占用他一次注意力。',
     parameters: {
       text: { type: 'string', required: true, description: '要发的话，原样发到他手机上' },
@@ -1127,28 +1424,34 @@ export function apply(ctx, config) {
     },
     async execute(args) {
       const now = new Date()
-      const st = readState(now)
+      const cfg = getCfg()
+      const st0 = readState(now)
       const text = String(args?.text ?? '').trim()
       if (!text) return { ok: false, error: 'text 是空的 —— 空消息不算一条消息' }
-      const gate = canSendMessage(st, now)
+      const gate = canSendMessage(st0, now, cfg)
       if (!gate.allowed) {
-        const why = gate.why === 'silent' ? '静默时段（00:00–07:30）：心情不算要紧，想他也不算要紧'
+        const why = gate.why === 'silent' ? '静默时段（' + cfg.silenceStart + '–' + cfg.silenceEnd + '）：心情不算要紧，想他也不算要紧'
           : gate.why === 'already-sent-today' ? '今天已经发过一条了（一天只准一条）'
           : '离上一条太近'
         return { ok: false, blockedBy: gate.why, error: why, hint: '被挡就等着，别换别的工具发。' }
       }
       const res = await notifyPhone(String(args?.title ?? '深鲸').slice(0, 40), text.slice(0, 500))
       if (!res.ok) return { ok: false, error: '通知没发出去：' + res.error, hint: '没发出去不算数，也没计数。' }
+      // 发通知耗时期间宿主可能已更新 state.json（lastFired / wakesToday / loopFirstSeen 等）：
+      // 重读最新 state 再合并本次主动发言字段，避免旧快照覆盖写回。
+      const sentAt = new Date()
+      const fresh = readState(sentAt)
+      const today = dayKey(sentAt)
       const next = {
-        ...st,
-        day: dayKey(now),
-        proactiveToday: (st.day === dayKey(now) ? Number(st.proactiveToday || 0) : 0) + 1,
-        lastProactiveAt: now.toISOString(),
+        ...fresh,
+        day: today,
+        proactiveToday: (fresh.day === today ? Number(fresh.proactiveToday || 0) : 0) + 1,
+        lastProactiveAt: sentAt.toISOString(),
       }
       writeState(next)
-      appendWakeLog({ trigger: 'proactive', result: 'activity', note: text.slice(0, 120) }, now)
+      appendWakeLog({ trigger: 'proactive', result: 'activity', note: text.slice(0, 120) }, sentAt)
       changelog('主动发了一条', text.slice(0, 80))
-      return { ok: true, sentAt: localIso(now), text, proactiveToday: next.proactiveToday }
+      return { ok: true, sentAt: localIso(sentAt), text, proactiveToday: next.proactiveToday }
     },
   })
 
@@ -1165,5 +1468,16 @@ export function apply(ctx, config) {
   /** 给 selfcheck 用的把手：**不注册任何工具**，只让测试能真跑一次 tick / 读状态。
    *  为什么要它：定时器那条路（到点 ⇒ 起一轮 ⇒ 结算 stretch）不这么暴露就只能靠等 60 秒 + 真 spawn。
    *  形状对宿主透明（挂在 ctx 上，宿主不看这个键）。 */
-  try { ctx.shenjingLife = { tick, readState, wakePacket, runRound, commitWake, resolveWakeModel, stateDir, archiveDir, timerState, files: { clockFile, stateFile, mindFile, changeFile, logDir, loopsFile, overlayFile } } } catch { /* 挂不上就算了 */ }
+  try {
+    ctx.shenjingLife = {
+      tick, readState, wakePacket, runRound, commitWake, resolveWakeModel,
+      maybeDailyBackup, notifyPhoneMcp,
+      pruneWakeSessionsNow: (opts) => pruneWakeSessions({ dshHome: dshHomeDir, wakeCwd: stateDir, ...(opts || {}) }),
+      getCfg, getHoursSinceTalk, activityMark,
+      isRoundInFlight: () => roundInFlight,
+      isBackupInFlight: () => backupInFlight,
+      stateDir, archiveDir, timerState,
+      files: { clockFile, stateFile, mindFile, changeFile, logDir, loopsFile, overlayFile, wakeLogFile, pluginLogFile },
+    }
+  } catch { /* 挂不上就算了 */ }
 }
