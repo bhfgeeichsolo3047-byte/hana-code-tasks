@@ -30,7 +30,7 @@ const hostDeps = await loadHostDeps()
 const defineTool = hostDeps.defineTool
 
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
@@ -44,6 +44,10 @@ import {
   parseLoops, openLoops, oldestLoopDays, mtimeMs,
   clockAnomalies, clockAnomalyLine, rememberKeys,
 } from './lib/state.mjs'
+import {
+  readClientDefaultModel, checkHeadlessProvider, writeHeadlessOverlay,
+  formatModelTag, diagnoseWakeFailure,
+} from './lib/model.mjs'
 
 export const name = 'shenjing-life'
 // ⭐ 'tools' 是 ctx.tools.register 要的；'timer' 是 ctx.setInterval 要的 ——
@@ -82,6 +86,29 @@ export function apply(ctx, config) {
   const journalDir = join(archiveDir, 'journal')
   const beatFile = join(stateDir, 'heartbeat-tick.json')
   const beatGaps = join(stateDir, 'heartbeat-tick-gaps.log')
+  const overlayFile = join(stateDir, 'headless-overlay.yml')
+  const wakeLogFile = join(stateDir, 'wake-run.log')
+  const dshHomeDir = dirname(stateDir)
+  const headlessProfileName = () => String(process.env.SHENJING_HEADLESS_PROFILE || 'headless').trim() || 'headless'
+  const resolveWakeModel = () => readClientDefaultModel(ctx, {
+    dshHome: dshHomeDir,
+    hostProfile: String(process.env.SHENJING_HOST_PROFILE || 'web').trim() || 'web',
+  })
+  const readNewLogTail = (file, fromOffset, maxBytes = 65536) => {
+    let fd
+    try {
+      const size = statSync(file).size
+      if (!Number.isFinite(size) || size <= fromOffset) return ''
+      const start = Math.max(fromOffset, size - maxBytes)
+      const len = size - start
+      if (len <= 0) return ''
+      const buf = Buffer.allocUnsafe(len)
+      fd = openSync(file, 'r')
+      const n = readSync(fd, buf, 0, len, start)
+      return buf.subarray(0, n).toString('utf8')
+    } catch { return '' }
+    finally { if (fd !== undefined) try { closeSync(fd) } catch { /* 忽略 */ } }
+  }
 
   /* ── 1. 最小的 IO 层：每个都可能失败，一个都不许把异常放出去 ── */
   const logLine = (msg) => {
@@ -426,12 +453,29 @@ export function apply(ctx, config) {
       try {
         const packet = wakePacket(now, trigger)
         const prompt = wakePromptFor(trigger, packet)
+        const profile = headlessProfileName()
+        const modelSel = resolveWakeModel()
+        const adapterCheck = modelSel ? checkHeadlessProvider(modelSel.provider, { dshHome: dshHomeDir, profile }) : null
+        if (adapterCheck?.status === 'likely-missing') {
+          logLine('⚠️ ' + adapterCheck.hint)
+        }
+        const ov = writeHeadlessOverlay(overlayFile, modelSel)
+        if (!ov.ok) {
+          logLine('写 headless-overlay.yml 失败（将沿用 profile 默认）：' + ov.error)
+        }
         // life 工具由 headless profile 的 patch 按 SHENJING_LIFE_HOME 条件插入
         // （见 /root/.dsh/profiles/headless/cordis.patch.yml）——子进程只在这个变量存在时才装。
-        const args = [...dsh.args, '--profile', String(process.env.SHENJING_HEADLESS_PROFILE || 'headless'), prompt]
+        const args = [
+          ...dsh.args,
+          '--profile', profile,
+          ...(ov.ok ? ['--patch', overlayFile] : []),
+          prompt,
+        ]
         const cwd = stateDir
-        logLine('唤醒开跑（' + trigger + '）：' + dsh.command + ' ' + dsh.args.join(' ') + ' … cwd=' + cwd)
+        const modelTag = formatModelTag(modelSel)
+        logLine('唤醒开跑（' + trigger + '，model=' + modelTag + '，mode=' + (modelSel?.mode || 'profile-default') + '）：' + dsh.command + ' ' + dsh.args.join(' ') + ' … cwd=' + cwd)
         const before = activityMark()
+        const wakeLogOffset = (() => { try { return statSync(wakeLogFile).size } catch { return 0 } })()
         const child = spawn(dsh.command, args, {
           cwd,
           shell: dsh.shell === true,
@@ -442,7 +486,7 @@ export function apply(ctx, config) {
           env: { ...process.env, SHENJING_LIFE_HOME: stateDir, SHENJING_ARCHIVE: archiveDir, SHENJING_WAKE_CHILD: '1', ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) },
         })
         // ⚠️ 这两个回调里**绝不能抛**：它们是 stream 的 data 回调，没人接 ⇒ 未捕获异常 ⇒ 整个宿主被杀
-        const pick = (buf) => { try { appendFileSync(join(stateDir, 'wake-run.log'), String(buf), 'utf8') } catch { /* 丢日志也不能抛 */ } }
+        const pick = (buf) => { try { appendFileSync(wakeLogFile, String(buf), 'utf8') } catch { /* 丢日志也不能抛 */ } }
         child.stdout?.on('data', pick)
         child.stderr?.on('data', pick)
         child.on('error', (e) => { try { logLine('唤醒那一轮起不来：' + String(e?.message ?? e)) } catch { /* 同上 */ } })
@@ -456,10 +500,18 @@ export function apply(ctx, config) {
             // 一天一夜之后读起来像"我选择了什么都不做"。空转是选择，崩溃不是。
             const changed = changedSince(before)
             const result = changed ? 'activity' : (code === 0 ? 'idle' : 'failed')
-            appendWakeLog({ trigger, result, note: 'exit=' + code }, at)
+            let note = 'exit=' + code + (modelSel ? ' model=' + modelTag : '')
+            if (code !== 0) {
+              const diag = diagnoseWakeFailure(readNewLogTail(wakeLogFile, wakeLogOffset))
+              if (diag) {
+                note += ' · ' + diag
+                logLine('唤醒异常诊断（' + trigger + '）：' + diag)
+              }
+            }
+            appendWakeLog({ trigger, result, note }, at)
             commitWake({ trigger, entryId, at, result })
             if (result === 'failed') noteWakeFailure(at, trigger, code)
-            logLine('唤醒结束（' + trigger + '，code=' + code + '，' + result + '）')
+            logLine('唤醒结束（' + trigger + '，code=' + code + '，' + result + '，model=' + modelTag + '）')
           } catch (e) { try { logLine('收尾出错（已兜住）：' + String(e?.stack ?? e)) } catch { /* 真的不能再抛了 */ } }
         })
         started = true
@@ -470,7 +522,7 @@ export function apply(ctx, config) {
           const wd = setTimeout(() => { try { logLine('唤醒超 20 分钟，掐掉'); child.kill('SIGKILL') } catch { /* 已经退了 */ } }, 20 * 60 * 1000)
           wd.unref?.()
         } catch { /* 没有 setTimeout 也照跑 */ }
-        return { started: true, trigger, profile: String(process.env.SHENJING_HEADLESS_PROFILE || 'headless'), cwd }
+        return { started: true, trigger, profile, cwd, model: modelSel, overlay: ov.ok ? overlayFile : null, adapterCheck }
       } finally { roundStarting = false }   // 起完就放开（锁的范围只到"spawn 完 + 挂好回调"）
     } catch (e) {
       // 起不来也只是"这一轮没跑成"，绝不该把宿主带下去
@@ -709,8 +761,24 @@ export function apply(ctx, config) {
       const open = openLoops(items)
       const logs = readTodayLogs(now)
       const due = dueClockEntry(readClockEntries(), now, st.lastFired)
+      const profile = headlessProfileName()
+      const modelSel = resolveWakeModel()
+      const adapterCheck = modelSel ? checkHeadlessProvider(modelSel.provider, { dshHome: dshHomeDir, profile }) : null
       return {
         ok: true, at: localIso(now), home: stateDir, archive: archiveDir,
+        model: {
+          followClientDefault: true,
+          current: modelSel ? {
+            provider: modelSel.provider,
+            model: modelSel.model,
+            ...(modelSel.reasoningEffort ? { reasoningEffort: modelSel.reasoningEffort } : {}),
+          } : null,
+          mode: modelSel?.mode || 'unavailable',
+          source: modelSel?.source || 'profile-default',
+          headlessProfile: profile,
+          overlay: overlayFile,
+          adapterCheck,
+        },
         clock: readClockEntries().map((e) => ({
           ...e,
           firedToday: String(st.lastFired?.[e.id] || '').startsWith(dayKey(now)),
@@ -1097,5 +1165,5 @@ export function apply(ctx, config) {
   /** 给 selfcheck 用的把手：**不注册任何工具**，只让测试能真跑一次 tick / 读状态。
    *  为什么要它：定时器那条路（到点 ⇒ 起一轮 ⇒ 结算 stretch）不这么暴露就只能靠等 60 秒 + 真 spawn。
    *  形状对宿主透明（挂在 ctx 上，宿主不看这个键）。 */
-  try { ctx.shenjingLife = { tick, readState, wakePacket, runRound, commitWake, stateDir, archiveDir, timerState, files: { clockFile, stateFile, mindFile, changeFile, logDir, loopsFile } } } catch { /* 挂不上就算了 */ }
+  try { ctx.shenjingLife = { tick, readState, wakePacket, runRound, commitWake, resolveWakeModel, stateDir, archiveDir, timerState, files: { clockFile, stateFile, mindFile, changeFile, logDir, loopsFile, overlayFile } } } catch { /* 挂不上就算了 */ }
 }

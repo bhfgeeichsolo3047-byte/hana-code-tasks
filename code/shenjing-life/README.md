@@ -68,11 +68,12 @@ cd <插件目录> && node selfcheck.mjs      # 0 = 全过；1 = 有断言没过
 ## 定时器那一跳的完整命令行
 
 ```
-<process.execPath> <探测到的 dsh bin.js> --profile headless <prompts/wake.md 渲染后的提示词>
-例：/usr/local/bin/node /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile headless "# 一次唤醒\n…"
+<process.execPath> <探测到的 dsh bin.js> --profile headless --patch <家目录>/headless-overlay.yml <prompts/wake.md 渲染后的提示词>
+例：/usr/local/bin/node /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile headless --patch ~/.dsh/shenjing-life/headless-overlay.yml "# 一次唤醒\n…"
 ```
 
-- `cwd` = 插件家目录；子进程环境里多两个变量：`SHENJING_LIFE_HOME`、`SHENJING_ARCHIVE`。
+- `cwd` = 插件家目录；子进程环境里多三个变量：`SHENJING_LIFE_HOME`、`SHENJING_ARCHIVE`、`SHENJING_WAKE_CHILD=1`。
+- **模型跟随客户端固定默认设置**：每轮唤醒前动态读取宿主 `agentDefaultModel.currentSelection()`（含 `provider` / `model` / `reasoningEffort`，无服务时兜底读取宿主 profile 的 `cordis.patch.yml`），不写死模型名，实时写入 `<家目录>/headless-overlay.yml` 并通过 `--patch` 传入 headless 进程；`life_status` 的 `model` 字段可查看当前解析结果与适配器检查状态。
 - dsh 的 bin.js 探测顺序：环境变量 `SHENJING_DSH_BIN` → node 解析器（`@deepseek-ai/dsh/lib/bin.js`）→ 常见全局位置 → 当前宿主进程入口。**探测不到就跳过并记日志**，不退化成裸 `dsh` 硬跑。
 - 一次唤醒独立会话跑一条，跑完写 `log/<日期>.jsonl`：`{at, trigger, result, note}`，`result` 是 `activity` / `idle`。
 - 这一整条在插件里没有对外暴露的"手动跑一轮"工具：v0.1 的唤醒只由定时器发起（`life_wake` 只返回 packet，不 spawn）。

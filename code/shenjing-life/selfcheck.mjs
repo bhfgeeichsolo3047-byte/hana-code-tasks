@@ -79,11 +79,25 @@ try {
   process.exit(1)
 }
 
+let mockDefaultModel = { provider: 'xdpool', model: 'hy4flash-free', reasoningEffort: 'high', remembers: false }
 const registered = []
 const timers = []
 const fakeCtx = {
   // ⭐ 宿主给的是**函数**（dshHomePath(...segments)），这里照样给函数 —— 别用字符串
-  get: (k) => (k === 'dshHomePath' ? (...seg) => (seg.length ? join(HOME, ...seg) : HOME) : undefined),
+  get: (k) => {
+    if (k === 'dshHomePath') return (...seg) => (seg.length ? join(HOME, ...seg) : HOME)
+    if (k === 'agentDefaultModel') {
+      return mockDefaultModel ? {
+        currentSelection: () => ({
+          provider: mockDefaultModel.provider,
+          model: mockDefaultModel.model,
+          ...(mockDefaultModel.reasoningEffort ? { reasoningEffort: mockDefaultModel.reasoningEffort } : {}),
+        }),
+        remembersLastSelection: () => mockDefaultModel.remembers === true,
+      } : undefined
+    }
+    return undefined
+  },
   logger: { info: () => {}, warn: () => {} },
   tools: { register: (t) => { registered.push(t); return t } },
   setInterval: (fn, ms) => { const t = setInterval(fn, ms); timers.push(t); return t },
@@ -282,11 +296,15 @@ ok(t1.settled, '08:00 的 exit 回调结算完')
 ok(stateNow().wakesToday === 1, '今天唤醒数 = 1（实际 ' + stateNow().wakesToday + '）')
 ok(stateNow().day === todayKey, 'state.day 跟模拟时钟是同一天（' + stateNow().day + ' / 期望 ' + todayKey + '）')
 const seen = readJSON(join(PLUGIN_HOME, 'spawn-seen.json'))
-// 完整命令行 = [node, <探测到的 dsh bin.js>, '--profile', 'headless', <提示词>]
+// 完整命令行 = [node, <探测到的 dsh bin.js>, '--profile', 'headless', '--patch', <overlay>, <提示词>]
 ok(seen.argv.includes('--profile') && seen.argv.includes('headless'), '命令行里有 --profile headless')
 ok(seen.argv[0] === '--profile', 'argv[0] = --profile（这一份是脚本自己看见的参数，真命令行见下面那行日志）')
 ok(seen.argv[1] === 'headless', 'argv[1] = headless（profile 传对了）')
-ok(String(seen.argv[2] || '').includes('三问') && String(seen.argv[2] || '').includes(PLUGIN_HOME), 'argv[2] 是 prompts/wake.md 渲染出来的提示词（里面有家目录和三问）')
+ok(seen.argv[2] === '--patch' && seen.argv[3] === files.overlayFile, 'argv[2..3] = --patch headless-overlay.yml')
+ok(String(seen.argv[4] || '').includes('三问') && String(seen.argv[4] || '').includes(PLUGIN_HOME), 'argv[4] 是 prompts/wake.md 渲染出来的提示词（里面有家目录和三问）')
+const overlayText = existsSync(files.overlayFile) ? readFileSync(files.overlayFile, 'utf8') : ''
+ok(overlayText.includes("provider: 'xdpool'") && overlayText.includes("model: 'hy4flash-free'") && overlayText.includes("reasoningEffort: 'high'") && overlayText.includes('rememberLastSelection: false'), 'headless-overlay.yml 写入了客户端默认固定模型与推理档位')
+ok(overlayText.includes('- id: credentials') && overlayText.includes('- id: authorization') && overlayText.includes('- id: deepseek-account'), 'headless-overlay.yml 打开了 credentials/authorization/deepseek-account')
 ok(seen.cwd === PLUGIN_HOME, 'cwd = 插件家目录')
 ok(seen.env.SHENJING_ARCHIVE === ARCHIVE, '子进程环境变量：档案目录传对了')
 ok(stateNow().lastWakeResult === 'idle', '结算成 idle')
@@ -557,6 +575,75 @@ ok(!bootThrew, 'keepalive/heartbeat.cjs 不在时 apply 不抛错', String(bootT
 
 for (const p of killed) { await reap(p) }
 }   // ← ⑭ 段：宿主态才跑（见段首那条说明）
+
+/* ── ⑮ 动态跟随客户端固定默认模型 ─────────────────────────────────────────── */
+head('⑮ 动态跟随客户端固定默认模型（无硬编码 + 热切换 + 纯函数）')
+const modelLib = await import('./lib/model.mjs')
+const ms1 = await call('life_status', {})
+ok(ms1.model?.followClientDefault === true && ms1.model?.current?.provider === 'xdpool' && ms1.model?.current?.model === 'hy4flash-free' && ms1.model?.current?.reasoningEffort === 'high',
+  'life_status.model 正确反映客户端默认固定模型（xdpool/hy4flash-free high）', JSON.stringify(ms1.model))
+ok(ms1.model?.mode === 'fixed' && ms1.model?.source === 'agentDefaultModel',
+  'life_status.model 标明了 fixed 与 agentDefaultModel 来源')
+
+// 热切换模拟客户端默认固定模型（不重跑 apply），验证实时跟随且不残留旧 reasoningEffort
+mockDefaultModel = { provider: 'deepseek-account', model: 'deepseek-v4-pro', remembers: false }
+const ms2 = await call('life_status', {})
+ok(ms2.model?.current?.provider === 'deepseek-account' && ms2.model?.current?.model === 'deepseek-v4-pro' && ms2.model?.current?.reasoningEffort === undefined,
+  '切换客户端默认固定模型后 life_status 实时更新且不残留旧 reasoningEffort', JSON.stringify(ms2.model))
+const mtBeforeSwitch = statSync(files.stateFile).mtimeMs
+const rrSwitch = life.runRound('selfcheck:model-switch', null)
+ok(rrSwitch.started === true && rrSwitch.model?.provider === 'deepseek-account' && rrSwitch.model?.model === 'deepseek-v4-pro',
+  'runRound 按新默认模型起跑')
+const settledSwitch = await waitFor(() => {
+  try {
+    const s = readJSON(join(PLUGIN_HOME, 'spawn-seen.json'))
+    return statSync(files.stateFile).mtimeMs !== mtBeforeSwitch && String(s.argv?.[4] || '').includes('selfcheck:model-switch')
+  } catch { return false }
+}, 8000)
+ok(settledSwitch, '模型切换后的这一轮 spawn 结算完成')
+const overlaySwitched = readFileSync(files.overlayFile, 'utf8')
+ok(overlaySwitched.includes("provider: 'deepseek-account'") && overlaySwitched.includes("model: 'deepseek-v4-pro'") && overlaySwitched.includes('rememberLastSelection: false') && !overlaySwitched.includes('reasoningEffort:'),
+  'headless-overlay.yml 动态切换为 deepseek-account/deepseek-v4-pro 且不含 reasoningEffort')
+
+// 无服务上下文时：沙箱隔离不越界读宿主真实目录 + patch 兜底解析
+mockDefaultModel = null
+ok(life.resolveWakeModel() === null, '沙箱无 agentDefaultModel 且无本地 patch 时返回 null（不泄漏宿主真目录）')
+ok(modelLib.readClientDefaultModel(fakeCtx, { allowPatchFallback: false }) === null, 'allowPatchFallback=false 时返回 null')
+const mockPatchFile = join(SANDBOX, 'mock-web-patch.yml')
+writeFileSync(mockPatchFile, [
+  '# - id: agent-default-model',
+  '#   config:',
+  '#     provider: fake',
+  '- id: agent-default-model',
+  '  name: "@deepseek-ai/dsh-agent-default-model"',
+  '  config:',
+  '    provider: xdpool',
+  '    model: "glm-5.3"',
+  '    reasoningEffort: \'medium\'',
+  '    rememberLastSelection: false',
+  '- id: other-plugin',
+  '  disabled: true',
+].join(NL), 'utf8')
+const fromPatch = modelLib.readClientDefaultModel({ get: () => undefined }, { patchFile: mockPatchFile })
+ok(fromPatch?.provider === 'xdpool' && fromPatch?.model === 'glm-5.3' && fromPatch?.reasoningEffort === 'medium' && fromPatch?.mode === 'fixed' && fromPatch?.source === 'profile-patch',
+  'parseAgentDefaultModelFromPatch 忽略注释并正确解析兜底 patch', JSON.stringify(fromPatch))
+
+// 纯函数与诊断辅助校验
+ok(modelLib.yamlQuote("a'b\nc") === "'a''b c'", 'yamlQuote 正确转义单引号并拍平换行')
+const sbProfiles = join(SANDBOX, 'profiles-test')
+mkdirSync(join(sbProfiles, 'profiles', 'headless', 'node_modules', 'dsh-xdpool'), { recursive: true })
+writeFileSync(join(sbProfiles, 'profiles', 'headless', 'package.json'), JSON.stringify({ dependencies: { 'dsh-xdpool': '3.0.7' } }), 'utf8')
+ok(modelLib.checkHeadlessProvider('deepseek-official', { dshHome: sbProfiles, profile: 'headless' })?.status === 'supported', 'checkHeadlessProvider: deepseek-official → supported')
+const xdChk = modelLib.checkHeadlessProvider('xdpool', { dshHome: sbProfiles, profile: 'headless' })
+ok(xdChk?.status === 'supported' && xdChk?.via === 'dsh-xdpool', 'checkHeadlessProvider: xdpool（已装 dsh-xdpool）→ supported', JSON.stringify(xdChk))
+const agyChk = modelLib.checkHeadlessProvider('antigravity', { dshHome: sbProfiles, profile: 'headless' })
+ok(agyChk?.status === 'likely-missing' && agyChk?.needPackage === 'dsh-agy-link', 'checkHeadlessProvider: antigravity（缺 dsh-agy-link）→ likely-missing', JSON.stringify(agyChk))
+ok(modelLib.checkHeadlessProvider('custom-foo', { dshHome: sbProfiles, profile: 'headless' })?.status === 'unknown', 'checkHeadlessProvider: 未知 provider → unknown')
+ok(modelLib.diagnoseWakeFailure('boot...\nNO_ADAPTER: no adapter registered for provider "antigravity"\nmore').includes('NO_ADAPTER'), 'diagnoseWakeFailure 提取 NO_ADAPTER 失败原因')
+const nullOv = modelLib.renderHeadlessOverlay(null)
+ok(nullOv.includes('- id: credentials') && nullOv.includes('- id: authorization') && nullOv.includes('- id: deepseek-account') && !nullOv.includes('agent-default-model'),
+  'renderHeadlessOverlay(null) 保留凭据解锁且不写入 agent-default-model')
+mockDefaultModel = { provider: 'xdpool', model: 'hy4flash-free', reasoningEffort: 'high', remembers: false }
 
 /* ── 收尾 ────────────────────────────────────────────────────────────────── */
 for (const t of timers) { try { clearInterval(t) } catch { /* 已经停了 */ } }
