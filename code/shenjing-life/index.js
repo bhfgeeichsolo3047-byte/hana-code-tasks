@@ -23,7 +23,7 @@
  *    必填用属性上的 required: true，不是顶层 required 数组。
  * ============================================================================
  */
-import { loadHostDeps } from './lib/hostdeps.mjs?v=2026-12-01-p0p2'
+import { loadHostDeps } from './lib/hostdeps.mjs?v=2026-12-01-p0p2b'
 
 // ⭐ defineTool / schemastery 从**宿主那棵树**里取（拿不到就用本地等价实现 / 降级）
 const hostDeps = await loadHostDeps()
@@ -48,11 +48,11 @@ import {
   parseLoops, openLoops, oldestLoopDays, syncLoopFirstSeen, mtimeMs,
   clockAnomalies, clockAnomalyLine, rememberKeys,
   readLastUserTalkMs, pruneWakeSessions,
-} from './lib/state.mjs?v=2026-12-01-p0p2'
+} from './lib/state.mjs?v=2026-12-01-p0p2b'
 import {
   readClientDefaultModel, checkHeadlessProvider, writeHeadlessOverlay,
   formatModelTag, diagnoseWakeFailure,
-} from './lib/model.mjs?v=2026-12-01-p0p2'
+} from './lib/model.mjs?v=2026-12-01-p0p2b'
 
 export const name = 'shenjing-life'
 // ⭐ 'tools' 是 ctx.tools.register 要的；'timer' 是 ctx.setInterval 要的 ——
@@ -1331,8 +1331,16 @@ export function apply(ctx, config) {
    * ⚠️ 闸门（静默时段/一天一条/太近不发）在 life_tell 里先跑，这里只管把话送出去。
    */
   const phoneBridgeConfig = () => {
+    const explicit = String(process.env.SHENJING_PHONE_BRIDGE || '').trim()
+    if (explicit) {
+      if (explicit === 'none' || explicit === 'off') return null
+      try {
+        const cfg = JSON.parse(readFileSync(explicit, 'utf8'))
+        if (cfg && (cfg.abstract || cfg.socketPath || (Number.isInteger(cfg.tcpPort) && cfg.tcpPort > 0))) return cfg
+      } catch { /* 显式指定无效时不回退到宿主真实桥 */ }
+      return null
+    }
     const candidates = [
-      String(process.env.SHENJING_PHONE_BRIDGE || '').trim(),
       '/var/lib/dsh-app/phone/bridge.json',
       join(String(process.env.DSH_HOME || '').trim() || join(homedir(), '.dsh'), 'dsh-app', 'phone', 'bridge.json'),
     ].filter(Boolean)

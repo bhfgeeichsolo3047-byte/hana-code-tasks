@@ -334,11 +334,17 @@ function clampCfgInt(v, lo, hi, fallback) {
   return Math.max(lo, Math.min(hi, n))
 }
 
+function sanitizeProfileName(v, fallback) {
+  const s = String(v ?? '').trim()
+  if (!s || /[\\/\0]/.test(s) || s === '.' || s === '..' || s.includes('..')) return fallback
+  return s
+}
+
 /** 规范化并钳制插件配置（支持 Cosmokit Volatile 包装值与环境变量覆盖） */
 export function resolvePluginConfig(raw = {}, env = process.env) {
   const src = raw && typeof raw === 'object' ? raw : {}
-  const headlessProfile = String(env?.SHENJING_HEADLESS_PROFILE || unwrapCfgValue(src.headlessProfile) || 'headless').trim() || 'headless'
-  const hostProfile = String(env?.SHENJING_HOST_PROFILE || unwrapCfgValue(src.hostProfile) || 'web').trim() || 'web'
+  const headlessProfile = sanitizeProfileName(env?.SHENJING_HEADLESS_PROFILE || unwrapCfgValue(src.headlessProfile), 'headless')
+  const hostProfile = sanitizeProfileName(env?.SHENJING_HOST_PROFILE || unwrapCfgValue(src.hostProfile), 'web')
   const wakeTimeoutMinutes = clampCfgInt(src.wakeTimeoutMinutes, 1, 120, DEFAULT_WAKE_TIMEOUT_MIN)
   const sMinRaw = parseHhmm(unwrapCfgValue(src.silenceStart))
   const eMinRaw = parseHhmm(unwrapCfgValue(src.silenceEnd))
@@ -699,7 +705,9 @@ export function readLastUserTalkMs(dshHome, opts = {}) {
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
   let latest = null
-  for (const c of candidates.slice(0, maxScan)) {
+  let validCount = 0
+  const fileLimit = Math.max(maxScan, 250)
+  for (const c of candidates.slice(0, fileLimit)) {
     let doc
     try { doc = JSON.parse(readFileSync(c.full, 'utf8')) } catch { continue }
     const id = doc?.record?.identity
@@ -709,9 +717,12 @@ export function readLastUserTalkMs(dshHome, opts = {}) {
     if (rows?.subagent?.val?.descriptorSeen === true) continue
     if (rows?.sessionListMetadata?.val?.blank === true) continue
     if (isExcludedCwd(id.cwd)) continue
+    validCount += 1
     const lastPromptAt = Number(rows?.sessionListMetadata?.val?.lastPromptAt)
-    if (!Number.isFinite(lastPromptAt) || lastPromptAt <= 0 || lastPromptAt > nowMs + 60_000) continue
-    if (latest === null || lastPromptAt > latest) latest = lastPromptAt
+    if (Number.isFinite(lastPromptAt) && lastPromptAt > 0 && lastPromptAt <= nowMs + 60_000) {
+      if (latest === null || lastPromptAt > latest) latest = lastPromptAt
+    }
+    if (validCount >= maxScan) break
   }
   return latest
 }

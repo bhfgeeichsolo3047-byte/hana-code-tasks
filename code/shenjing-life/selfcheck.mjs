@@ -761,7 +761,7 @@ head('⑱ P1：writeJson 无 .tmp 残留 & life_tell 发通知期间不覆盖宿
   const tellTimers = []
   try {
     process.env.SHENJING_BRIDGE = 'http://127.0.0.1:' + port
-    process.env.SHENJING_PHONE_BRIDGE = join(SANDBOX, 'no-phone-bridge.json')
+    process.env.SHENJING_PHONE_BRIDGE = 'none'
     process.env.SHENJING_BRIDGE_HEADERS = join(SANDBOX, 'no-headers')
     const stBeforeTell = stateNow()
     writeFileSync(files.stateFile, JSON.stringify({ ...stBeforeTell, proactiveToday: 0, lastProactiveAt: null }, null, 2), 'utf8')
@@ -907,7 +907,13 @@ head('㉑ P2：定时器 disposer 卸载清理 & notifyPhoneMcp 对端提前关�
   // notifyPhoneMcp：服务端接上即 end()，必须在远小于 5s 超时内返回失败
   const sockFile = join(SANDBOX, 'early-close.sock')
   try { rmSync(sockFile, { force: true }) } catch { /* ignore */ }
-  const mcpSrv = net.createServer((s) => { s.end() })
+  const mcpSocks = new Set()
+  const mcpSrv = net.createServer((s) => {
+    mcpSocks.add(s)
+    s.on('close', () => mcpSocks.delete(s))
+    s.resume()
+    s.end()
+  })
   await new Promise((r) => mcpSrv.listen(sockFile, r))
   const bridgeCfgFile = join(SANDBOX, 'early-bridge.json')
   writeFileSync(bridgeCfgFile, JSON.stringify({ socketPath: sockFile, token: 't' }), 'utf8')
@@ -922,6 +928,8 @@ head('㉑ P2：定时器 disposer 卸载清理 & notifyPhoneMcp 对端提前关�
   } finally {
     if (keepPhone === undefined) delete process.env.SHENJING_PHONE_BRIDGE
     else process.env.SHENJING_PHONE_BRIDGE = keepPhone
+    for (const s of mcpSocks) { try { s.destroy() } catch { /* ignore */ } }
+    mcpSrv.closeAllConnections?.()
     await new Promise((r) => mcpSrv.close(r))
     try { rmSync(sockFile, { force: true }) } catch { /* ignore */ }
   }
@@ -991,9 +999,9 @@ head('㉒ P2：life_wake 默认仅返回未完成项（保留原 index）& 清�
 head('㉓ P2：Config schema 导出与钳制 & maybeDailyBackup 日志与超时保护')
 {
   ok(Boolean(mod.Config) && typeof mod.Config === 'function', '导出了 Schemastery Config schema')
-  const clamped = st.resolvePluginConfig({ wakeTimeoutMinutes: 999, retainWakeSessions: -5, silenceStart: 'invalid' }, {})
-  ok(clamped.wakeTimeoutMinutes === 120 && clamped.retainWakeSessions === 0 && clamped.silenceStart === '00:00' && clamped.headlessProfile === 'headless',
-    'resolvePluginConfig 对异常配置值安全钳制并回退合法默认', JSON.stringify(clamped))
+  const clamped = st.resolvePluginConfig({ wakeTimeoutMinutes: 999, retainWakeSessions: -5, silenceStart: 'invalid', headlessProfile: '../etc/passwd', hostProfile: 'web/bad' }, {})
+  ok(clamped.wakeTimeoutMinutes === 120 && clamped.retainWakeSessions === 0 && clamped.silenceStart === '00:00' && clamped.headlessProfile === 'headless' && clamped.hostProfile === 'web',
+    'resolvePluginConfig 对异常/越界配置值安全钳制并拦截路径穿越', JSON.stringify(clamped))
 
   const syncTestDir = join(SANDBOX, 'sync-test')
   mkdirSync(syncTestDir, { recursive: true })

@@ -750,6 +750,46 @@ def _duty_night_starts(log_path):
     return out
 
 
+def _duty_failure_streak(log_path, now_s=None, window_hours=24):
+    """从 duty.log 尾部量「跑失败却记成跑完」—— NO_ADAPTER / code=1 的连败。
+
+    2026-12-01 中午补：exit 13 原来只问「跑没跑」，不问「跑成没跑成」。
+    11-30 起值班轮每轮 NO_ADAPTER、code=1、picked=0，账却记 true，它一声不响。
+    读不到返回 None（没量，不许当没问题）。
+    返回 (no_adapter 次数, code=1 结束次数, code=0 结束次数)，只数最近 window_hours 小时。
+    """
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 4 * 1024 * 1024))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    if now_s is None:
+        now_s = time.time()
+    cutoff = now_s - window_hours * 3600
+    no_adapter = code1 = code0 = 0
+    cur_epoch = None   # NO_ADAPTER 那行自己没时间戳（时间戳在上一行 ⚠️），继承最近一次
+    for line in text.splitlines():
+        ts = line.split(None, 1)[0] if line.strip() else ""
+        try:
+            cur_epoch = _iso_epoch(ts)
+        except Exception:
+            pass
+        e = cur_epoch
+        if e is None or e < cutoff:
+            continue
+        if "NO_ADAPTER" in line:
+            no_adapter += 1
+        if "刷B站结束" in line:
+            if "code=1" in line:
+                code1 += 1
+            elif "code=0" in line:
+                code0 += 1
+    return (no_adapter, code1, code0)
+
+
 def _count_report_picks(report_path):
     """数今天的报告里 `### BVxxxxxxxxxx` 有几条 —— 跟插件 perDay 那道闸同一个口径。
     读不到返回 None（那是没量，不写成 0）。"""
@@ -863,6 +903,11 @@ def check_duty_silence(dsh_home=None, state_path=None, now=None, max_age_hours=N
             by_day.setdefault(time.strftime("%Y-%m-%d", time.localtime(e)), []).append(e)
         early_days = [d for d, es in sorted(by_day.items())
                       if all(time.localtime(e).tm_hour < DUTY_EARLY_HOUR for e in es)]
+        # 2026-12-01 中午修：旧措辞写「18:00 之后那一班从来没开跑过」，可 duty.log 里
+        # 11-02/11-09/11-25/11-27 本地19点（北京18点）都 code=0 跑成过 —— 「从来没」是假的。
+        # 尺子攒了十天历史就照 11-07 旧稿念。现在只看最近 7 天，按事实说「多次」，不说「从来没」。
+        recent_days = [d for d in early_days
+                       if (now_s - time.mktime(time.strptime(d, "%Y-%m-%d"))) <= 7 * 86400]
         latest = max(starts)
         latest_dt = time.localtime(latest)
         if latest_dt.tm_hour < DUTY_EARLY_HOUR and len(early_days) >= 2:
@@ -878,13 +923,28 @@ def check_duty_silence(dsh_home=None, state_path=None, now=None, max_age_hours=N
                 ledger = ("账本里一个夜间键都没有（%s）"
                           % ("、".join("`%s`" % k for k in night_keys) or "空"))
             hits.append((
-                "夜班只在零点开跑：最近一次 window:night 开跑是 %s，翻得到账的 %d 天全在天亮前"
-                % (time.strftime("%m-%d %H:%M", latest_dt), len(early_days)),
-                "夜班窗口写的是 18:00–09:00，18:00 之后那一班从来没开跑过。" + ledger
-                + "；count=%s picked=%s" % (st.get("count"), st.get("picked"))))
-    elif starts is None:
+                "最近 %d 天里夜班有 %d 天只在天亮前开跑：最近一次 window:night 在 %s"
+                % (7, len(recent_days), time.strftime("%m-%d %H:%M", latest_dt)),
+                "夜班窗口写的是 18:00–09:00（本机 19:00 起）；这几天的夜班都落在 06:00 前。"
+                + ledger + "；count=%s picked=%s" % (st.get("count"), st.get("picked"))))
+
+    # 2026-12-01 中午补：上面几条都只问「跑没跑」，不问「跑成没跑成」。
+    # 11-30 起每轮 NO_ADAPTER / code=1 / picked=0，账照样记 true —— 得单列一条，
+    # 否则「空转」和「真跑」在账本上长得一样，尺子只会对着已经修好的窗口老问题喊。
+    if starts is None:
         hits.append(("duty.log 读不了，夜班到底在几点跑，这次没量",
                      "%s —— 没量不等于没问题" % (log_path or _duty_log_path(dsh_home))))
+    streak = _duty_failure_streak(log_path or _duty_log_path(dsh_home), now_s=now_s)
+    if streak is None:
+        hits.append(("duty.log 读不了，值班轮跑成没跑成这次没量",
+                     "%s —— 没量不等于没问题" % (log_path or _duty_log_path(dsh_home))))
+    elif streak[0] >= 3 and streak[1] >= 3 and streak[2] == 0:
+        hits.append((
+            "值班轮最近 24 小时连着 %d 轮 NO_ADAPTER、%d 轮 code=1 结束，一轮都没跑成"
+            % (streak[0], streak[1]),
+            "picked=%s 而 state.json 把班次记成跑完（true）—— 空转被记成完成。" % st.get("picked")
+            + "多半是设置里钉的模型在这个 profile 没有适配器（见 duty.log 里的 ⚠️ 行）；"
+            "这跟『没跑』是两种病，别照着窗口去修。"))
 
     # 今晚那一班到底开了没有（2026-11-25 加；2026-11-28 21:36 改了两处）
     # 上面那条量的是「历史全在天亮前」，这条量的是「今天该开的那班开了没有」。
@@ -1340,9 +1400,47 @@ def main():
                      else "报了但没说清是定时器那一层停的"))
             print("          峰谷关着、连手动轮也 30 小时前 → %s"
                   % ("报出来了" if bing13c else "二十多小时没人跑，却说安静"))
+
+            # 反例十四（2026-12-01 中午加）：「跑了、全失败、记成跑完」要能报。
+            # 旧尺子只问跑没跑，不问跑成没跑成 —— 11-30 起每轮 NO_ADAPTER/code=1，
+            # 账记 true，它一声不响。造两份日志：连续 NO_ADAPTER 必须红，成功的不许红。
+            ok14 = None
+            def write_duty_log_runs(name, runs):
+                p = os.path.join(duty_dir, name)
+                with open(p, "w", encoding="utf-8") as f:
+                    for mins_ago, fail in runs:
+                        e = fake_now - mins_ago * 60
+                        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(e)) + ".000Z"
+                        if fail:
+                            f.write("%s  ⚠️ 模型没有适配器 ⇒ 钉了的照用、不换\n" % stamp)
+                            f.write('dsh: NO_ADAPTER: no adapter registered for provider "xdpool"\n')
+                            f.write("%s  刷B站结束（window:night，code=1）\n" % stamp)
+                        else:
+                            f.write("%s  刷B站结束（window:night，code=0）\n" % stamp)
+                return p
+
+            log_fail = write_duty_log_runs("duty-fail.log",
+                                           [(30, True), (90, True), (150, True)])
+            log_ok = write_duty_log_runs("duty-ok.log",
+                                         [(30, False), (90, False), (150, False)])
+            p_fail_state = write_duty_state(
+                time.mktime(time.strptime(fake_today + " 12:03:00", "%Y-%m-%d %H:%M:%S")),
+                {(fake_today + ":noon"): True})
+            h_fail, _ = check_duty_silence(state_path=p_fail_state, now=fake_now,
+                                           log_path=log_fail)
+            h_ok_runs, _ = check_duty_silence(state_path=p_fail_state, now=fake_now,
+                                              log_path=log_ok)
+            yao14 = any("NO_ADAPTER" in t for t, _ in h_fail)
+            qu14 = not any("NO_ADAPTER" in t for t, _ in h_ok_runs)
+            ok14 = yao14 and qu14
+            print("反例十四：连着三轮 NO_ADAPTER/code=1 却记成跑完 → %s"
+                  % ("报出来了" if yao14 else "没报，空转被当成真跑"))
+            print("          三轮都 code=0 真跑成 → %s"
+                  % ("没误报" if qu14 else "把对的判成错的，会天天误报"))
         except Exception as e:
             ok11 = False
             ok13c = False
+            ok14 = False
             print("反例十一：跑的时候出错了（%s：%s）" % (e.__class__.__name__, e))
 
         return 0 if (ok and ok2 and ok4 is not False and ok5 is not False
@@ -1350,7 +1448,8 @@ def main():
                      and ok8 is not False and ok9 is not False
                      and ok10 is not False and ok11 is not False
                      and ok12 is not False and ok13 is not False
-                     and ok13b is not False and ok13c is not False) else 9
+                     and ok13b is not False and ok13c is not False
+                     and ok14 is not False) else 9
 
     print("历史整包 %d 份（%s … %s）" % (
         len(bundles), os.path.basename(bundles[0]), os.path.basename(bundles[-1])))
