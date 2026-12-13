@@ -4,7 +4,7 @@
     "payload/runtime/memories.json": "3e755b5d1b0bfc9f0c2af3262a237986cc70fbcff1cb44c5c321c3ef52967414",
     "payload/runtime/USER.md": "54ee6d358b6c0f4de5d8157fa0b08856eb78c8c201dfd59e384f058cb259b0d7",
     "payload/runtime/MEMORY.md": "867acb26ac6d1c5aa843ab115ad1148b4efd34a84b4bd0c06c2d91ec5935fc77",
-    "payload/documents/index.json": "755cd5b784917cc28100c5735bd9419f8de896ffd689f7e2d2be8e9e7d460caf",
+    "payload/documents/index.json": "ed5b87cb63482b46c69f4a0599ce74f06bc99286685f6e1dcf19571e2ed5ae97",
     "payload/documents/active/document-f08e1253.md": "3890048cf979baabffb8aa33482c384da5a2fad3f8110e95fb7289a37a246934",
     "payload/documents/active/shenjing-preset-agent-f020768f.md": "d540fe75dd5a85bb9fbb7b1681f4b218a468af9bc0fa395edf4f5d3c766988bf",
     "payload/documents/active/dsh-bili-scroll-aarch64-uv-f4e00ab9.md": "11c0677fe12f8c8bc370f779deead3d15f6ee314ffc5c8f960e790cf32652d89",
@@ -27,7 +27,7 @@
     "payload/documents/active/dsh-github-3786cec6.md": "1d360c3bc5cd38ea69bd3b0ac37e5ab4b369adc67ebd8c23962d0cf5bdfef827",
     "payload/documents/active/shenjing-brain-40176df2.md": "7cb0016428adf08a576cc9ff3510cb90b68a0b81ff3fb07bf3c129d4f69ea5f0",
     "payload/data/.dsh-memory-bodies.json": "ec4f56db0c880f372595b5989e878f027010de2bf6cebb6c6f472c94c52961df",
-    "payload/data/aa485e22-d947-4812-a27b-5740e64c3a2c/mnemon.db": "7a74759b012295667adfeb07fa3c1412d2ee8c732e9d2dee0ff07afd8421aa48",
-    "payload/data/default/mnemon.db": "2f5d66b34667983442625e98b6fb3e723538563f710f7ec592d35c4ec5cf559e"
+    "payload/data/aa485e22-d947-4812-a27b-5740e64c3a2c/mnemon.db": "93b4e63f696f6e86b707665293dd57e20eec648da7beff85a3085c0125789d9d",
+    "payload/data/default/mnemon.db": "36fae08c72eeb4cf5d148d467d9813c26cc72ade438c208d6bee7a63dd70fa79"
   }
 }
