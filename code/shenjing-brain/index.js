@@ -374,9 +374,9 @@ export function apply(ctx,config){
     const richness=num(current.expressionRichness,.5)
     const card=normalizeCard(s.card||{},emotion,[],{richness})
     const text=renderGuidance(emotion,[],card,'等待本轮用户消息',{richness,endocrine,endocrineLink:bool(current.endocrineLinked,true)})
-    const existingSections=Array.isArray(result.sections)?result.sections:[]
+    const existingContexts=Array.isArray(result.contexts)?result.contexts:[]
     appendLog(home,'guidance',{sessionId:id,status:'等待本轮用户消息',chars:text.length,render:'static-fallback'})
-    return {...result,sections:[...existingSections.filter(x=>x?.name!=='shenjing:brain'),{name:'shenjing:brain',order:SECTION_ORDER,text}]}
+    return {...result,contexts:[...existingContexts.filter(x=>x?.name!=='shenjing:brain'),{name:'shenjing:brain',text}]}
    }
    const everyStep=bool(current.guidanceEveryStep,false)
    if(everyStep||!s.rendered||s.renderedSeq!==pending.seq){
@@ -389,9 +389,9 @@ export function apply(ctx,config){
     s.renderedSeq=pending.seq;s.renderedAt=new Date().toISOString();health.guidancePerTurn++;saveHealth()
     appendLog(home,'guidance',{sessionId:id,status:s.status,chars:s.rendered.length,render:'fresh'})
    }
-   const existing=Array.isArray(result.sections)?result.sections:[]
-   const sections=[...existing.filter(x=>x?.name!=='shenjing:brain'),{name:'shenjing:brain',order:SECTION_ORDER,text:s.rendered}]
-   return {...result,sections}
+   const existingContexts=Array.isArray(result.contexts)?result.contexts:[]
+   const contexts=[...existingContexts.filter(x=>x?.name!=='shenjing:brain'),{name:'shenjing:brain',text:s.rendered}]
+   return {...result,contexts}
   }catch(e){fail('assemble',e);return result}
  })
 
