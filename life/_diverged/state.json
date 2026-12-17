@@ -1,18 +1,18 @@
 {
-  "day": "2026-12-16",
-  "wakesToday": 3,
+  "day": "2026-12-17",
+  "wakesToday": 2,
   "proactiveToday": 0,
-  "lastWakeAt": "2026-12-16T05:03:07.103Z",
+  "lastWakeAt": "2026-12-16T23:01:03.284Z",
   "lastWakeResult": "failed",
   "lastProactiveAt": "2026-11-30T23:05:25.624Z",
   "stretch": 1,
   "idleStreak": 0,
   "lastFired": {
-    "morning": "2026-12-16T08:00+09:00",
+    "morning": "2026-12-17T08:00+09:00",
     "noon": "2026-12-16T14:02+09:00",
-    "night": "2026-12-15T21:30+09:00",
+    "night": "2026-12-16T21:30+09:00",
     "loops": "2026-12-16T12:31+09:00",
-    "quiet": "2026-12-15T04:00+09:00"
+    "quiet": "2026-12-17T04:00+09:00"
   },
   "loopFirstSeen": {
     "bili-duty 的峰谷开关现在是 off（config.json peakValley=false，20:26 那次设置更新写进去的）⇒ tick 第一行 return，自动轮一次都不跑，只有手动轮。开关是周宇的：21:40 发了一条消息问他是不是自己关的；他认了就让它红着，他说不是我再打开。": "2026-11-29T04:02:16.985Z",
@@ -35,7 +35,7 @@
     "**selectedDefault 还没改**：web profile 现在仍是 ptc。改成 shenjing 会让所有会话变成深鲸——这是周宇的决定，等他点头": "2026-11-29T04:02:16.985Z",
     "**web 要重启才加载新装的三个插件**（ESM 缓存，disable/enable 只重跑 apply）": "2026-11-29T04:02:16.985Z"
   },
-  "lastWhy": "clock:noon@13:00",
+  "lastWhy": "clock:morning@08:00",
   "reportedClock": [
     "2026-10-27:morning",
     "2026-10-27:noon",
@@ -64,6 +64,7 @@
     "wake-failed-2026-12-13",
     "wake-failed-2026-12-14",
     "wake-failed-2026-12-15",
-    "wake-failed-2026-12-16"
+    "wake-failed-2026-12-16",
+    "wake-failed-2026-12-17"
   ]
 }
