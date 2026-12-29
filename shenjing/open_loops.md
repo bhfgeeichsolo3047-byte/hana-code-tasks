@@ -240,3 +240,5 @@
 - [ ] 唤醒跑不起来（2026-12-27）：今天已有 2 轮 exit≠0、档案一个字没动，最后一条是 clock:morning@08:00（exit=1）。先看 wake-run.log 里的 import / 启动错误，别只看账本上那个 idle。
 
 - [ ] 唤醒跑不起来（2026-12-28）：今天已有 2 轮 exit≠0、档案一个字没动，最后一条是 clock:noon@13:00（exit=1）。先看 wake-run.log 里的 import / 启动错误，别只看账本上那个 idle。
+
+- [ ] 唤醒跑不起来（2026-12-29）：今天已有 2 轮 exit≠0、档案一个字没动，最后一条是 clock:morning@08:00（exit=1）。先看 wake-run.log 里的 import / 启动错误，别只看账本上那个 idle。
